@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/supply-postgres"]
+members = ["crates/channel-registry", "crates/supply-postgres"]
 
 [workspace.package]
 version = "0.1.0"
