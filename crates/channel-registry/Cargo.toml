@@ -7,5 +7,13 @@ license.workspace = true
 publish.workspace = true
 description = "渠道登记：按类型内置接口地址和适配器，只存账号与密钥引用。"
 
+[dependencies]
+kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time"] }
+
 [lints]
 workspace = true
