@@ -1,0 +1,11 @@
+[package]
+name = "supply-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "模型目录的 Postgres 存储与查找：按模型精确匹配到渠道。"
+
+[lints]
+workspace = true
