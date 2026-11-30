@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "burncloud-template"
+name = "supply-postgres"
 version = "0.1.0"
