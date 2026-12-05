@@ -203,7 +203,7 @@ fn database(error: sqlx::Error) -> StoreError {
 #[rustfmt::skip]
 mod tests {
     use kernel::model::{ChannelId, UnixMillis};
-    use super::{accept_write, parse_kind, Account, AdapterId, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef, WriteMiss, MIGRATION_TABLE};
+    use super::{accept_write, finish_rejected, parse_kind, write_row, Account, AdapterId, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef, WriteMiss, MIGRATION_TABLE};
     use crate::StoreError;
     fn registration(id: &str, account: &str, key_ref: &str, at: u64) -> ChannelRegistration {
         ChannelRegistration { id: ChannelId(id.to_owned()), kind: ChannelKind::Qiniu, account: Account(account.to_owned()), key_ref: KeyRef(key_ref.to_owned()), updated_at: UnixMillis(at) }
@@ -244,6 +244,23 @@ mod tests {
         assert_eq!(accept_write(1, Some(&target), &target), Ok(()));
         assert_eq!(accept_write(1, Some(&stale), &target), Err(WriteMiss::Stale));
         assert_eq!(accept_write(1, None, &target), Err(WriteMiss::Stale));
+    }
+
+    #[test]
+    fn rejected_write_rolls_back_and_reports_the_miss() {
+        runtime().block_on(async {
+            let registry = opened().await;
+            registry.migrate().await.expect("migrate");
+            let record = registration("ch-qiniu-rollback", "acct-qiniu-test", "key-ref-qiniu-1", 5);
+            for (miss, expected) in [(WriteMiss::NotFound, "missing"), (WriteMiss::Stale, "database")] {
+                let mut tx = registry.pool.begin().await.expect("begin");
+                assert_eq!(write_row(&mut *tx, &record, 5).await.expect("write"), 1);
+                let error = finish_rejected(tx, miss).await.expect_err("rejected");
+                assert_eq!(failure(&error), expected);
+                assert_eq!(format!("{error:?}").contains("upsert did not reach the target state"), miss == WriteMiss::Stale);
+                assert_eq!(failure(&registry.get(&record.id).await.expect_err("rolled back")), "missing");
+            }
+        });
     }
 
     #[test]
