@@ -284,11 +284,20 @@ mod tests {
             status: ListingStatus::Delisted,
             ..listed.clone()
         };
+        let relisted = CatalogRecord {
+            channel: ChannelId("ch-relisted".to_owned()),
+            ..listed.clone()
+        };
         assert_eq!(
             accept_write(0, Some(&listed), &delisted),
             Err(WriteMiss::Stale)
         );
+        assert_eq!(
+            accept_write(0, Some(&listed), &relisted),
+            Err(WriteMiss::Stale)
+        );
         assert_eq!(accept_write(0, Some(&delisted), &delisted), Ok(()));
+        assert_eq!(accept_write(0, Some(&relisted), &relisted), Ok(()));
         assert_eq!(accept_write(0, None, &delisted), Err(WriteMiss::NotFound));
     }
 
@@ -317,7 +326,7 @@ mod tests {
             assert_eq!(catalog.get(&listed.model).await.expect("get"), listed);
             let route = ModelRoute { model: listed.model.clone(), channel: listed.channel.clone(), upstream_model: listed.model.clone() };
             assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
-            assert_eq!(catalog.channels(&listed.model).await.expect("channels"), [route]);
+            assert_eq!(catalog.channels(&listed.model).await.expect("channels"), std::slice::from_ref(&route));
             let mut misses = Vec::new();
             for name in ["gpt-4o", "gpt-4o-mini-2024", "GPT-4o-mini", ""] {
                 misses.push(rejection(&catalog.lookup(&ModelId(name.to_owned())).await.expect_err("miss")));
@@ -329,11 +338,15 @@ mod tests {
             assert_eq!(rejection(&catalog.lookup(&listed.model).await.expect_err("delisted")), "unknown");
             assert_eq!(rejection(&catalog.channels(&listed.model).await.expect_err("delisted")), "unknown");
             assert_eq!(catalog.get(&listed.model).await.expect("kept"), delisted);
-            let relisted = row(ListingStatus::Listed, 512, 30, "ch-openai", "gpt-4o-mini");
+            let relisted = row(ListingStatus::Listed, 512, 30, "ch-relisted", "gpt-4o-mini");
             catalog.upsert(&relisted).await.expect("relist");
             let back = ModelRoute { model: relisted.model.clone(), channel: relisted.channel.clone(), upstream_model: relisted.model.clone() };
+            assert_ne!(back, route);
+            assert_ne!(back.channel, delisted.channel);
             assert_eq!(catalog.lookup(&relisted.model).await.expect("back"), back);
-            assert_eq!(catalog.channels(&relisted.model).await.expect("back"), [back]);
+            let channels = catalog.channels(&relisted.model).await.expect("back");
+            assert_eq!(channels, std::slice::from_ref(&back));
+            assert!(!channels.contains(&route));
             assert_eq!(catalog.get(&relisted.model).await.expect("listed"), relisted);
             assert_eq!(failure(&catalog.get(&ModelId("missing-model".to_owned())).await.expect_err("get")), "missing");
             let mut zero = relisted.clone();
