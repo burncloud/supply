@@ -272,12 +272,21 @@ fn database(error: sqlx::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::{
         accept_write, finish_rejected, parse_kind, write_row, Account, AdapterId, ChannelKind,
         ChannelRegistration, ChannelRegistry, KeyRef, WriteMiss, MIGRATION_TABLE,
     };
     use crate::StoreError;
     use kernel::model::{ChannelId, UnixMillis};
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+    use sqlx::Connection;
     fn registration(id: &str, account: &str, key_ref: &str, at: u64) -> ChannelRegistration {
         ChannelRegistration {
             id: ChannelId(id.to_owned()),
@@ -348,6 +357,123 @@ mod tests {
         assert_eq!(accept_write(1, None, &target), Err(WriteMiss::Stale));
     }
 
+    fn write_pg_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) {
+        let len = u32::try_from(payload.len() + 4).expect("frame length");
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(tag);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).expect("write frame");
+    }
+
+    fn spawn_rollback_peer(fail_rollback: bool) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let rollbacks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&rollbacks);
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut startup_len = [0_u8; 4];
+            if stream.read_exact(&mut startup_len).is_err() {
+                return;
+            }
+            let body_len = usize::try_from(u32::from_be_bytes(startup_len))
+                .expect("startup length")
+                .saturating_sub(4);
+            let mut startup_body = vec![0_u8; body_len];
+            if stream.read_exact(&mut startup_body).is_err() {
+                return;
+            }
+            write_pg_frame(&mut stream, b'R', &0_u32.to_be_bytes());
+            write_pg_frame(&mut stream, b'Z', b"I");
+            let mut header = [0_u8; 5];
+            while stream.read_exact(&mut header).is_ok() {
+                let tag = header[0];
+                let len_bytes = [header[1], header[2], header[3], header[4]];
+                let msg_len = usize::try_from(u32::from_be_bytes(len_bytes))
+                    .expect("message length")
+                    .saturating_sub(4);
+                let mut payload = vec![0_u8; msg_len];
+                if stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag == b'Q' {
+                    let sql = payload.strip_suffix(b"\0").unwrap_or(&payload);
+                    if sql == b"BEGIN" {
+                        write_pg_frame(&mut stream, b'C', b"BEGIN\0");
+                        write_pg_frame(&mut stream, b'Z', b"T");
+                    } else if sql == b"ROLLBACK" {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        if fail_rollback {
+                            write_pg_frame(
+                                &mut stream,
+                                b'E',
+                                b"SERROR\0VERROR\0C57P01\0Mrollback failed\0\0",
+                            );
+                        } else {
+                            write_pg_frame(&mut stream, b'C', b"ROLLBACK\0");
+                        }
+                        write_pg_frame(&mut stream, b'Z', b"I");
+                    }
+                }
+            }
+        });
+        (port, rollbacks, handle)
+    }
+
+    async fn connect_peer(port: u16) -> sqlx::PgConnection {
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username("test")
+            .database("test")
+            .ssl_mode(PgSslMode::Disable);
+        sqlx::PgConnection::connect_with(&options)
+            .await
+            .expect("connect")
+    }
+
+    #[test]
+    fn finish_rejected_sends_rollback_before_returning() {
+        runtime().block_on(async {
+            let (port, rollbacks, handle) = spawn_rollback_peer(false);
+            let mut conn = connect_peer(port).await;
+            let cases = [
+                (WriteMiss::NotFound, "missing"),
+                (WriteMiss::Stale, "database"),
+            ];
+            for (index, (miss, expected)) in cases.into_iter().enumerate() {
+                let tx = conn.begin().await.expect("begin");
+                let error = finish_rejected(tx, miss).await.expect_err("rejected");
+                assert_eq!(failure(&error), expected);
+                assert_eq!(
+                    format!("{error:?}").contains("upsert did not reach the target state"),
+                    miss == WriteMiss::Stale
+                );
+                assert_eq!(rollbacks.load(Ordering::SeqCst), index + 1);
+            }
+            drop(conn);
+            handle.join().expect("peer");
+
+            let (port, rollbacks, handle) = spawn_rollback_peer(true);
+            let mut conn = connect_peer(port).await;
+            let tx = conn.begin().await.expect("begin");
+            let error = finish_rejected(tx, WriteMiss::NotFound)
+                .await
+                .expect_err("rollback failure");
+            assert_eq!(failure(&error), "database");
+            assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+            drop(conn);
+            handle.join().expect("peer");
+        });
+    }
+
     #[test]
     fn rejected_write_rolls_back_and_reports_the_miss() {
         runtime().block_on(async {
@@ -358,7 +484,17 @@ mod tests {
                 (WriteMiss::NotFound, "missing"),
                 (WriteMiss::Stale, "database"),
             ] {
-                let mut tx = registry.pool.begin().await.expect("begin");
+                let mut conn = registry.pool.acquire().await.expect("acquire");
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("pid");
+                let mut tx = conn.begin().await.expect("begin");
+                sqlx::query("SELECT pg_advisory_xact_lock($1, 1)")
+                    .bind(pid)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("lock");
                 assert_eq!(write_row(&mut *tx, &record, 5).await.expect("write"), 1);
                 let error = finish_rejected(tx, miss).await.expect_err("rejected");
                 assert_eq!(failure(&error), expected);
@@ -366,11 +502,41 @@ mod tests {
                     format!("{error:?}").contains("upsert did not reach the target state"),
                     miss == WriteMiss::Stale
                 );
+                let released: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, 1)")
+                    .bind(pid)
+                    .fetch_one(&registry.pool)
+                    .await
+                    .expect("try lock");
+                assert!(released);
+                drop(conn);
                 assert_eq!(
                     failure(&registry.get(&record.id).await.expect_err("rolled back")),
                     "missing"
                 );
             }
+            let mut conn = registry.pool.acquire().await.expect("acquire");
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("pid");
+            let mut tx = conn.begin().await.expect("begin");
+            assert_eq!(write_row(&mut *tx, &record, 5).await.expect("write"), 1);
+            let terminated: bool =
+                sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000::bigint)")
+                    .bind(pid)
+                    .fetch_one(&registry.pool)
+                    .await
+                    .expect("terminate");
+            assert!(terminated);
+            let error = finish_rejected(tx, WriteMiss::NotFound)
+                .await
+                .expect_err("rollback failure");
+            assert_eq!(failure(&error), "database");
+            drop(conn);
+            assert_eq!(
+                failure(&registry.get(&record.id).await.expect_err("terminated")),
+                "missing"
+            );
         });
     }
 
