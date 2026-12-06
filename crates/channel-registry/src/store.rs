@@ -475,6 +475,33 @@ mod tests {
         });
     }
 
+    async fn terminate_backend(pool: &sqlx::PgPool, pid: i32, backend_start: &str) {
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .expect("terminate");
+        assert!(terminated);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let alive: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') = $2)",
+                )
+                .bind(pid)
+                .bind(backend_start)
+                .fetch_one(pool)
+                .await
+                .expect("check backend");
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("backend exited");
+    }
+
     #[test]
     fn rejected_write_rolls_back_and_reports_the_miss() {
         runtime().block_on(async {
@@ -516,19 +543,15 @@ mod tests {
                 );
             }
             let mut conn = registry.pool.acquire().await.expect("acquire");
-            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *conn)
-                .await
-                .expect("pid");
+            let (pid, backend_start): (i32, String) = sqlx::query_as(
+                "SELECT pid, to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .expect("backend");
             let mut tx = conn.begin().await.expect("begin");
             assert_eq!(write_row(&mut *tx, &record, 5).await.expect("write"), 1);
-            let terminated: bool =
-                sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000::bigint)")
-                    .bind(pid)
-                    .fetch_one(&registry.pool)
-                    .await
-                    .expect("terminate");
-            assert!(terminated);
+            terminate_backend(&registry.pool, pid, &backend_start).await;
             let error = finish_rejected(tx, WriteMiss::NotFound)
                 .await
                 .expect_err("rollback failure");
