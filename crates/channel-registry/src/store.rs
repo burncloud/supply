@@ -273,7 +273,7 @@ fn database(error: sqlx::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
@@ -428,8 +428,9 @@ mod tests {
     }
 
     async fn connect_peer(port: u16) -> sqlx::PgConnection {
-        let options = PgConnectOptions::new()
+        let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
+            .hostaddr(Ipv4Addr::LOCALHOST)
             .port(port)
             .username("test")
             .database("test")
