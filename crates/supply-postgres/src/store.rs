@@ -212,19 +212,36 @@ mod tests {
     use super::{accept_write, CatalogRecord, ListingStatus, PostgresCatalog, WriteMiss};
     use crate::StoreError;
 
-    #[rustfmt::skip]
-    fn row(status: ListingStatus, tokens: u64, at: u64, channel: &str, model: &str) -> CatalogRecord {
-        CatalogRecord { model: ModelId(model.to_owned()), channel: ChannelId(channel.to_owned()), status, max_output_tokens: tokens, updated_at: UnixMillis(at) }
+    fn row(
+        status: ListingStatus,
+        tokens: u64,
+        at: u64,
+        channel: &str,
+        model: &str,
+    ) -> CatalogRecord {
+        CatalogRecord {
+            model: ModelId(model.to_owned()),
+            channel: ChannelId(channel.to_owned()),
+            status,
+            max_output_tokens: tokens,
+            updated_at: UnixMillis(at),
+        }
     }
 
-    #[rustfmt::skip]
     fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread().enable_io().enable_time().build().expect("runtime")
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("runtime")
     }
 
-    #[rustfmt::skip]
     async fn joined(pool: &sqlx::PgPool, sql: &'static str) -> String {
-        sqlx::query_scalar::<_, String>(sql).fetch_all(pool).await.expect("query").join(",")
+        sqlx::query_scalar::<_, String>(sql)
+            .fetch_all(pool)
+            .await
+            .expect("query")
+            .join(",")
     }
 
     fn rejection(error: &CatalogError<StoreError>) -> &'static str {
@@ -244,11 +261,16 @@ mod tests {
     }
 
     #[test]
-    #[rustfmt::skip]
     fn zero_row_listed_readback_is_not_delisted() {
         let listed = row(ListingStatus::Listed, 1, 1, "ch-openai", "gpt-4o-mini");
-        let delisted = CatalogRecord { status: ListingStatus::Delisted, ..listed.clone() };
-        assert_eq!(accept_write(0, Some(&listed), &delisted), Err(WriteMiss::Stale));
+        let delisted = CatalogRecord {
+            status: ListingStatus::Delisted,
+            ..listed.clone()
+        };
+        assert_eq!(
+            accept_write(0, Some(&listed), &delisted),
+            Err(WriteMiss::Stale)
+        );
         assert_eq!(accept_write(0, Some(&delisted), &delisted), Ok(()));
         assert_eq!(accept_write(0, None, &delisted), Err(WriteMiss::NotFound));
     }
