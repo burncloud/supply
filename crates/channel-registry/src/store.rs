@@ -58,43 +58,62 @@ pub struct ChannelRegistry {
     pool: sqlx::PgPool,
 }
 
-#[rustfmt::skip]
 impl ChannelKind {
     /// 该类型内置的公开接口地址。
     #[must_use]
     pub const fn endpoint(self) -> &'static str {
-        match self { Self::Qiniu => {
-            // EXTERNAL: https://developer.qiniu.com/aitokenapi/13379/real-time-ai-interface-api
-            "https://api.qnaigc.com/v1"
-        } }
+        match self {
+            Self::Qiniu => {
+                // EXTERNAL: https://developer.qiniu.com/aitokenapi/13379/real-time-ai-interface-api
+                "https://api.qnaigc.com/v1"
+            }
+        }
     }
     /// 该类型内置的折扣抓取适配器标识，供日后抓取使用。本 crate 不实现抓取。
     #[must_use]
-    pub const fn discount_adapter(self) -> AdapterId { match self { Self::Qiniu => AdapterId::QiniuDiscount } }
+    pub const fn discount_adapter(self) -> AdapterId {
+        match self {
+            Self::Qiniu => AdapterId::QiniuDiscount,
+        }
+    }
     /// 该类型内置的模型清单适配器标识，供日后抓取使用。本 crate 不实现抓取。
     #[must_use]
-    pub const fn model_list_adapter(self) -> AdapterId { match self { Self::Qiniu => AdapterId::QiniuModelList } }
-    const fn label(self) -> &'static str { match self { Self::Qiniu => "qiniu" } }
+    pub const fn model_list_adapter(self) -> AdapterId {
+        match self {
+            Self::Qiniu => AdapterId::QiniuModelList,
+        }
+    }
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Qiniu => "qiniu",
+        }
+    }
 }
 
-#[rustfmt::skip]
 impl ChannelRegistration {
     /// 该登记所属类型内置的公开接口地址。
     #[must_use]
-    pub const fn endpoint(&self) -> &'static str { self.kind.endpoint() }
+    pub const fn endpoint(&self) -> &'static str {
+        self.kind.endpoint()
+    }
     /// 该登记所属类型内置的折扣抓取适配器标识。
     #[must_use]
-    pub const fn discount_adapter(&self) -> AdapterId { self.kind.discount_adapter() }
+    pub const fn discount_adapter(&self) -> AdapterId {
+        self.kind.discount_adapter()
+    }
     /// 该登记所属类型内置的模型清单适配器标识。
     #[must_use]
-    pub const fn model_list_adapter(&self) -> AdapterId { self.kind.model_list_adapter() }
+    pub const fn model_list_adapter(&self) -> AdapterId {
+        self.kind.model_list_adapter()
+    }
 }
 
-#[rustfmt::skip]
 impl ChannelRegistry {
     /// 使用已经连上的池。调用方接着执行 [`Self::migrate`]。
     #[must_use]
-    pub const fn new(pool: sqlx::PgPool) -> Self { Self { pool } }
+    pub const fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
 
     /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。
     ///
@@ -104,9 +123,18 @@ impl ChannelRegistry {
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        let mut migrator = Migrator::with_migrations(vec![Migration::new(1, "channel_registry".into(), MigrationType::Simple, include_str!("../migrations/0001_channel_registry.sql").into_sql_str(), false)]);
+        let mut migrator = Migrator::with_migrations(vec![Migration::new(
+            1,
+            "channel_registry".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0001_channel_registry.sql").into_sql_str(),
+            false,
+        )]);
         migrator.dangerous_set_table_name(MIGRATION_TABLE);
-        migrator.run(&self.pool).await.map_err(|error| StoreError::Migrate(Box::new(error)))
+        migrator
+            .run(&self.pool)
+            .await
+            .map_err(|error| StoreError::Migrate(Box::new(error)))
     }
 
     /// 插入或按 `id` 覆盖。只接受 `id`、`kind`、`account`、`key_ref`、`updated_at`。
@@ -143,33 +171,55 @@ impl ChannelRegistry {
     }
 }
 
-#[rustfmt::skip]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteMiss { NotFound, Stale }
-
-#[rustfmt::skip]
-fn accept_write(rows: u64, read: Option<&ChannelRegistration>, target: &ChannelRegistration) -> Result<(), WriteMiss> {
-    if read.is_some_and(|row| row == target) { Ok(()) } else if rows == 0 && read.is_none() { Err(WriteMiss::NotFound) } else { Err(WriteMiss::Stale) }
+enum WriteMiss {
+    NotFound,
+    Stale,
 }
-#[rustfmt::skip]
+
+fn accept_write(
+    rows: u64,
+    read: Option<&ChannelRegistration>,
+    target: &ChannelRegistration,
+) -> Result<(), WriteMiss> {
+    if read.is_some_and(|row| row == target) {
+        Ok(())
+    } else if rows == 0 && read.is_none() {
+        Err(WriteMiss::NotFound)
+    } else {
+        Err(WriteMiss::Stale)
+    }
+}
 fn prepare(record: &ChannelRegistration) -> Result<i64, StoreError> {
     reject_nul(&record.id.0)?;
     reject_nul(&record.account.0)?;
     reject_nul(&record.key_ref.0)?;
-    if record.account.0.is_empty() { return Err(StoreError::EmptyAccount); }
-    if record.key_ref.0.is_empty() { return Err(StoreError::EmptyKeyRef); }
+    if record.account.0.is_empty() {
+        return Err(StoreError::EmptyAccount);
+    }
+    if record.key_ref.0.is_empty() {
+        return Err(StoreError::EmptyKeyRef);
+    }
     i64::try_from(record.updated_at.0).map_err(|_| StoreError::ClockOutOfRange)
 }
-#[rustfmt::skip]
 fn reject_nul(value: &str) -> Result<(), StoreError> {
-    if value.contains('\0') { Err(StoreError::InvalidInput) } else { Ok(()) }
+    if value.contains('\0') {
+        Err(StoreError::InvalidInput)
+    } else {
+        Ok(())
+    }
 }
-#[rustfmt::skip]
 fn parse_kind(value: &str) -> Result<ChannelKind, StoreError> {
-    match value { "qiniu" => Ok(ChannelKind::Qiniu), _ => Err(StoreError::UnknownKind) }
+    match value {
+        "qiniu" => Ok(ChannelKind::Qiniu),
+        _ => Err(StoreError::UnknownKind),
+    }
 }
-#[rustfmt::skip]
-async fn write_row<'e, E>(executor: E, record: &ChannelRegistration, updated_at: i64) -> Result<u64, StoreError>
+async fn write_row<'e, E>(
+    executor: E,
+    record: &ChannelRegistration,
+    updated_at: i64,
+) -> Result<u64, StoreError>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
@@ -177,22 +227,43 @@ where
         .bind(record.id.0.as_str()).bind(record.kind.label()).bind(record.account.0.as_str()).bind(record.key_ref.0.as_str()).bind(updated_at)
         .execute(executor).await.map_err(database)?.rows_affected())
 }
-#[rustfmt::skip]
-async fn fetch<'e, E>(executor: E, id: &ChannelId) -> Result<Option<ChannelRegistration>, StoreError>
+async fn fetch<'e, E>(
+    executor: E,
+    id: &ChannelId,
+) -> Result<Option<ChannelRegistration>, StoreError>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let Some(row) = sqlx::query("SELECT id, kind, account, key_ref, updated_at FROM channel_registry WHERE id = $1").bind(id.0.as_str()).fetch_optional(executor).await.map_err(database)? else { return Ok(None) };
+    let Some(row) = sqlx::query(
+        "SELECT id, kind, account, key_ref, updated_at FROM channel_registry WHERE id = $1",
+    )
+    .bind(id.0.as_str())
+    .fetch_optional(executor)
+    .await
+    .map_err(database)?
+    else {
+        return Ok(None);
+    };
     let kind: String = row.try_get("kind").map_err(database)?;
     let updated_at: i64 = row.try_get("updated_at").map_err(database)?;
-    Ok(Some(ChannelRegistration { id: ChannelId(row.try_get("id").map_err(database)?), kind: parse_kind(&kind)?, account: Account(row.try_get("account").map_err(database)?), key_ref: KeyRef(row.try_get("key_ref").map_err(database)?), updated_at: UnixMillis(u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?) }))
+    Ok(Some(ChannelRegistration {
+        id: ChannelId(row.try_get("id").map_err(database)?),
+        kind: parse_kind(&kind)?,
+        account: Account(row.try_get("account").map_err(database)?),
+        key_ref: KeyRef(row.try_get("key_ref").map_err(database)?),
+        updated_at: UnixMillis(u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?),
+    }))
 }
-#[rustfmt::skip]
-async fn finish_rejected(tx: sqlx::Transaction<'_, sqlx::Postgres>, miss: WriteMiss) -> Result<(), StoreError> {
+async fn finish_rejected(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    miss: WriteMiss,
+) -> Result<(), StoreError> {
     tx.rollback().await.map_err(database)?;
     match miss {
         WriteMiss::NotFound => Err(StoreError::NotFound),
-        WriteMiss::Stale => Err(database(sqlx::Error::Protocol("upsert did not reach the target state".into()))),
+        WriteMiss::Stale => Err(database(sqlx::Error::Protocol(
+            "upsert did not reach the target state".into(),
+        ))),
     }
 }
 fn database(error: sqlx::Error) -> StoreError {
@@ -200,29 +271,50 @@ fn database(error: sqlx::Error) -> StoreError {
 }
 
 #[cfg(test)]
-#[rustfmt::skip]
 mod tests {
-    use kernel::model::{ChannelId, UnixMillis};
-    use super::{accept_write, parse_kind, Account, AdapterId, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef, WriteMiss, MIGRATION_TABLE};
+    use super::{
+        accept_write, parse_kind, Account, AdapterId, ChannelKind, ChannelRegistration,
+        ChannelRegistry, KeyRef, WriteMiss, MIGRATION_TABLE,
+    };
     use crate::StoreError;
+    use kernel::model::{ChannelId, UnixMillis};
     fn registration(id: &str, account: &str, key_ref: &str, at: u64) -> ChannelRegistration {
-        ChannelRegistration { id: ChannelId(id.to_owned()), kind: ChannelKind::Qiniu, account: Account(account.to_owned()), key_ref: KeyRef(key_ref.to_owned()), updated_at: UnixMillis(at) }
+        ChannelRegistration {
+            id: ChannelId(id.to_owned()),
+            kind: ChannelKind::Qiniu,
+            account: Account(account.to_owned()),
+            key_ref: KeyRef(key_ref.to_owned()),
+            updated_at: UnixMillis(at),
+        }
     }
     fn failure(error: &StoreError) -> &'static str {
         match error {
-            StoreError::NotFound => "missing", StoreError::EmptyAccount => "account", StoreError::EmptyKeyRef => "key",
-            StoreError::InvalidInput => "nul", StoreError::ClockOutOfRange => "clock", StoreError::UnknownKind => "kind",
-            StoreError::Database(_) => "database", StoreError::Migrate(_) => "migrate",
+            StoreError::NotFound => "missing",
+            StoreError::EmptyAccount => "account",
+            StoreError::EmptyKeyRef => "key",
+            StoreError::InvalidInput => "nul",
+            StoreError::ClockOutOfRange => "clock",
+            StoreError::UnknownKind => "kind",
+            StoreError::Database(_) => "database",
+            StoreError::Migrate(_) => "migrate",
         }
     }
     fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread().enable_io().enable_time().build().expect("runtime")
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("runtime")
     }
     async fn opened() -> ChannelRegistry {
         ChannelRegistry::new(crate::testdb::schema_pool(&crate::testdb::database_url()).await)
     }
     async fn text(pool: &sqlx::PgPool, sql: &str) -> String {
-        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.to_owned())).fetch_all(pool).await.expect("query").join(",")
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.to_owned()))
+            .fetch_all(pool)
+            .await
+            .expect("query")
+            .join(",")
     }
     async fn plant(pool: &sqlx::PgPool, table: &str) {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {table} (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)"))).execute(pool).await.expect("create");
@@ -232,17 +324,27 @@ mod tests {
         format!("SELECT version::text || ',' || description || ',' || success::text || ',' || encode(checksum, 'hex') || ',' || execution_time::text || ',' || installed_on::text FROM {table}")
     }
     async fn place(pool: &sqlx::PgPool, id: &str) -> String {
-        sqlx::query_scalar("SELECT ctid::text FROM channel_registry WHERE id = $1").bind(id).fetch_one(pool).await.expect("ctid")
+        sqlx::query_scalar("SELECT ctid::text FROM channel_registry WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("ctid")
     }
     #[test]
     fn zero_row_readback_matches_target() {
         let target = registration("ch-qiniu-1", "acct-qiniu-test", "key-ref-qiniu-1", 10);
         let stale = registration("ch-qiniu-1", "acct-old", "key-ref-old", 9);
         assert_eq!(accept_write(0, Some(&target), &target), Ok(()));
-        assert_eq!(accept_write(0, Some(&stale), &target), Err(WriteMiss::Stale));
+        assert_eq!(
+            accept_write(0, Some(&stale), &target),
+            Err(WriteMiss::Stale)
+        );
         assert_eq!(accept_write(0, None, &target), Err(WriteMiss::NotFound));
         assert_eq!(accept_write(1, Some(&target), &target), Ok(()));
-        assert_eq!(accept_write(1, Some(&stale), &target), Err(WriteMiss::Stale));
+        assert_eq!(
+            accept_write(1, Some(&stale), &target),
+            Err(WriteMiss::Stale)
+        );
         assert_eq!(accept_write(1, None, &target), Err(WriteMiss::Stale));
     }
 

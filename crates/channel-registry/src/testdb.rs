@@ -16,17 +16,28 @@ fn next_schema() -> String {
     format!("s{pid}_{seq:x}")
 }
 
-#[rustfmt::skip]
 pub(crate) async fn schema_pool(url: &str) -> sqlx::PgPool {
     let schema = next_schema();
     let admin = sqlx::PgPool::connect(url).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&admin).await.expect("schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("schema");
     admin.close().await;
-    PgPoolOptions::new().max_connections(8).after_connect(move |conn, _meta| {
-        let schema_name = schema.clone();
-        Box::pin(async move {
-            sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema_name}"))).execute(&mut *conn).await?;
-            Ok(())
+    PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |conn, _meta| {
+            let schema_name = schema.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET search_path TO {schema_name}"
+                )))
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
         })
-    }).connect(url).await.expect("pool")
+        .connect(url)
+        .await
+        .expect("pool")
 }
