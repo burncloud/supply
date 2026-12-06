@@ -5,7 +5,7 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 use supply::errors::{CatalogError, CatalogRejection};
 use supply::model::ModelRoute;
-use supply::ports::Catalog;
+use supply::ports::{Catalog, Listings};
 
 use crate::StoreError;
 
@@ -124,18 +124,34 @@ impl Catalog for PostgresCatalog {
         &self,
         model: &ModelId,
     ) -> impl Future<Output = Result<ModelRoute, CatalogError<Self::Error>>> + Send {
-        let pool = self.pool.clone();
-        let model = model.clone();
-        async move {
-            match fetch(&pool, &model).await {
-                Ok(Some(record)) if record.status == ListingStatus::Listed => Ok(ModelRoute {
-                    model: record.model,
-                    channel: record.channel,
-                }),
-                Ok(_) => Err(CatalogError::Rejected(CatalogRejection::UnknownModel)),
-                Err(error) => Err(CatalogError::Storage(error)),
-            }
-        }
+        listed_route(self.pool.clone(), model.clone())
+    }
+}
+
+impl Listings for PostgresCatalog {
+    type Error = StoreError;
+
+    fn channels(
+        &self,
+        model: &ModelId,
+    ) -> impl Future<Output = Result<Vec<ModelRoute>, CatalogError<Self::Error>>> + Send {
+        let route = listed_route(self.pool.clone(), model.clone());
+        async move { route.await.map(|found| vec![found]) }
+    }
+}
+
+async fn listed_route(
+    pool: sqlx::PgPool,
+    model: ModelId,
+) -> Result<ModelRoute, CatalogError<StoreError>> {
+    match fetch(&pool, &model).await {
+        Ok(Some(record)) if record.status == ListingStatus::Listed => Ok(ModelRoute {
+            upstream_model: record.model.clone(),
+            model: record.model,
+            channel: record.channel,
+        }),
+        Ok(_) => Err(CatalogError::Rejected(CatalogRejection::UnknownModel)),
+        Err(error) => Err(CatalogError::Storage(error)),
     }
 }
 
@@ -207,7 +223,8 @@ fn database(error: sqlx::Error) -> StoreError {
 mod tests {
     use kernel::model::{ChannelId, ModelId, UnixMillis};
     use supply::errors::{CatalogError, CatalogRejection};
-    use supply::ports::Catalog;
+    use supply::model::ModelRoute;
+    use supply::ports::{Catalog, Listings};
 
     use super::{accept_write, CatalogRecord, ListingStatus, PostgresCatalog, WriteMiss};
     use crate::StoreError;
@@ -298,21 +315,25 @@ mod tests {
             let listed = row(ListingStatus::Listed, 128, 10, "ch-openai", "gpt-4o-mini");
             catalog.upsert(&listed).await.expect("upsert");
             assert_eq!(catalog.get(&listed.model).await.expect("get"), listed);
-            let found = catalog.lookup(&listed.model).await.expect("lookup");
-            assert_eq!((found.model, found.channel), (listed.model.clone(), listed.channel.clone()));
+            let route = ModelRoute { model: listed.model.clone(), channel: listed.channel.clone(), upstream_model: listed.model.clone() };
+            assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
+            assert_eq!(catalog.channels(&listed.model).await.expect("channels"), [route]);
             let mut misses = Vec::new();
             for name in ["gpt-4o", "gpt-4o-mini-2024", "GPT-4o-mini", ""] {
                 misses.push(rejection(&catalog.lookup(&ModelId(name.to_owned())).await.expect_err("miss")));
+                misses.push(rejection(&catalog.channels(&ModelId(name.to_owned())).await.expect_err("miss")));
             }
-            assert_eq!(misses, ["unknown", "unknown", "unknown", "unknown"]);
+            assert_eq!(misses, ["unknown"; 8]);
             let delisted = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
             catalog.upsert(&delisted).await.expect("delist");
             assert_eq!(rejection(&catalog.lookup(&listed.model).await.expect_err("delisted")), "unknown");
+            assert_eq!(rejection(&catalog.channels(&listed.model).await.expect_err("delisted")), "unknown");
             assert_eq!(catalog.get(&listed.model).await.expect("kept"), delisted);
             let relisted = row(ListingStatus::Listed, 512, 30, "ch-openai", "gpt-4o-mini");
             catalog.upsert(&relisted).await.expect("relist");
-            let found = catalog.lookup(&relisted.model).await.expect("back");
-            assert_eq!((found.model, found.channel), (relisted.model.clone(), relisted.channel.clone()));
+            let back = ModelRoute { model: relisted.model.clone(), channel: relisted.channel.clone(), upstream_model: relisted.model.clone() };
+            assert_eq!(catalog.lookup(&relisted.model).await.expect("back"), back);
+            assert_eq!(catalog.channels(&relisted.model).await.expect("back"), [back]);
             assert_eq!(catalog.get(&relisted.model).await.expect("listed"), relisted);
             assert_eq!(failure(&catalog.get(&ModelId("missing-model".to_owned())).await.expect_err("get")), "missing");
             let mut zero = relisted.clone();
@@ -324,6 +345,10 @@ mod tests {
             assert_eq!(failure(&catalog.get(&late.model).await.expect_err("no late")), "missing");
             sqlx::query("DROP TABLE catalog").execute(&catalog.pool).await.expect("drop");
             match catalog.lookup(&listed.model).await {
+                Err(CatalogError::Storage(StoreError::Database(_))) => {}
+                other => panic!("expected storage, got {other:?}"),
+            }
+            match catalog.channels(&listed.model).await {
                 Err(CatalogError::Storage(StoreError::Database(_))) => {}
                 other => panic!("expected storage, got {other:?}"),
             }

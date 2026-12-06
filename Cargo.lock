@@ -532,8 +532,8 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.7.0"
-source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+version = "0.8.0"
+source = "git+https://github.com/burncloud/next?rev=7161c0898596da1ed42aae62af65b3575393652a#7161c0898596da1ed42aae62af65b3575393652a"
 
 [[package]]
 name = "libc"
@@ -1043,8 +1043,8 @@ dependencies = [
 
 [[package]]
 name = "supply"
-version = "0.7.0"
-source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+version = "0.8.0"
+source = "git+https://github.com/burncloud/next?rev=7161c0898596da1ed42aae62af65b3575393652a#7161c0898596da1ed42aae62af65b3575393652a"
 dependencies = [
  "kernel",
 ]
