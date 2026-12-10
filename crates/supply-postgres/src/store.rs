@@ -14,7 +14,9 @@ use crate::StoreError;
 /// `Listed` 表示已上架，[`PostgresCatalog`] 的查找接口会返回对应路由。`Delisted` 表示已下架，记录仍保留在表中但查找接口视为未命中。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListingStatus {
+    /// 已上架，查找接口会返回对应路由。
     Listed,
+    /// 已下架，记录保留在表中但查找接口视为未命中。
     Delisted,
 }
 
