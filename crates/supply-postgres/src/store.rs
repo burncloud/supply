@@ -10,6 +10,8 @@ use supply::ports::{Catalog, Listings};
 use crate::StoreError;
 
 /// 目录里一个模型的上架状态。
+///
+/// `Listed` 表示已上架，[`PostgresCatalog`] 的查找接口会返回对应路由。`Delisted` 表示已下架，记录仍保留在表中但查找接口视为未命中。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListingStatus {
     Listed,
@@ -19,10 +21,15 @@ pub enum ListingStatus {
 /// 目录表的一行：模型原文、渠道原文、上架状态、最大输出 token 数、调用方传入的更新时间。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRecord {
+    /// 调用方传入的模型标识原文，也是主键。
     pub model: ModelId,
+    /// 该模型路由到的渠道标识原文。
     pub channel: ChannelId,
+    /// 当前上架状态。
     pub status: ListingStatus,
+    /// 该模型允许的最大输出 token 数，必须大于 0。
     pub max_output_tokens: u64,
+    /// 调用方传入的更新时间。
     pub updated_at: UnixMillis,
 }
 
@@ -97,14 +104,7 @@ impl PostgresCatalog {
             }
         }
         let missed = fetch(&mut *tx, &record.model).await?;
-        tx.rollback().await.map_err(database)?;
-        if missed.is_none() {
-            Err(StoreError::NotFound)
-        } else {
-            Err(database(sqlx::Error::Protocol(
-                "upsert did not reach the target state".into(),
-            )))
-        }
+        finish_missed(tx, missed.as_ref(), record).await
     }
 
     /// 按 `ModelId` 精确读取一行，包括已下架。
@@ -189,10 +189,32 @@ fn column_values(record: &CatalogRecord) -> Result<(i64, i64, &'static str), Sto
     ))
 }
 
+async fn finish_missed(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    read: Option<&CatalogRecord>,
+    target: &CatalogRecord,
+) -> Result<(), StoreError> {
+    match accept_write(0, read, target) {
+        Ok(()) => tx.commit().await.map_err(database),
+        Err(miss) => {
+            tx.rollback().await.map_err(database)?;
+            match miss {
+                WriteMiss::NotFound => Err(StoreError::NotFound),
+                WriteMiss::Stale => Err(database(sqlx::Error::Protocol(
+                    "upsert did not reach the target state".into(),
+                ))),
+            }
+        }
+    }
+}
+
 async fn fetch<'e, E>(executor: E, model: &ModelId) -> Result<Option<CatalogRecord>, StoreError>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
+    if model.0.contains('\0') {
+        return Ok(None);
+    }
     let row = sqlx::query("SELECT model, channel, status, max_output_tokens, updated_at FROM catalog WHERE model = $1")
     .bind(model.0.as_str())
     .fetch_optional(executor)
@@ -222,11 +244,14 @@ fn database(error: sqlx::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use kernel::model::{ChannelId, ModelId, UnixMillis};
+    use sqlx::Connection;
     use supply::errors::{CatalogError, CatalogRejection};
     use supply::model::ModelRoute;
     use supply::ports::{Catalog, Listings};
 
-    use super::{accept_write, CatalogRecord, ListingStatus, PostgresCatalog, WriteMiss};
+    use super::{
+        accept_write, finish_missed, CatalogRecord, ListingStatus, PostgresCatalog, WriteMiss,
+    };
     use crate::StoreError;
 
     fn row(
@@ -365,6 +390,159 @@ mod tests {
                 Err(CatalogError::Storage(StoreError::Database(_))) => {}
                 other => panic!("expected storage, got {other:?}"),
             }
+        });
+    }
+
+    async fn migrated() -> PostgresCatalog {
+        let pool = crate::testdb::schema_pool(&crate::testdb::database_url()).await;
+        let catalog = PostgresCatalog::new(pool);
+        catalog.migrate().await.expect("migrate");
+        catalog
+    }
+
+    fn route_of(record: &CatalogRecord) -> ModelRoute {
+        ModelRoute {
+            model: record.model.clone(),
+            channel: record.channel.clone(),
+            upstream_model: record.model.clone(),
+        }
+    }
+
+    async fn skip_hits(pool: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("SELECT last_value FROM skip_hits")
+            .fetch_one(pool)
+            .await
+            .expect("hits")
+    }
+
+    async fn insert_raw(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, record: &CatalogRecord) {
+        let (tokens, updated_at, status) = super::column_values(record).expect("columns");
+        sqlx::query("INSERT INTO catalog (model, channel, status, max_output_tokens, updated_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(record.model.0.as_str())
+            .bind(record.channel.0.as_str())
+            .bind(status)
+            .bind(tokens)
+            .bind(updated_at)
+            .execute(&mut **tx)
+            .await
+            .expect("insert");
+    }
+
+    async fn assert_nul_miss(catalog: &PostgresCatalog, raw: &str) {
+        let id = ModelId(raw.to_owned());
+        let lookup = rejection(&catalog.lookup(&id).await.expect_err("lookup"));
+        let channels = rejection(&catalog.channels(&id).await.expect_err("channels"));
+        let get = failure(&catalog.get(&id).await.expect_err("get"));
+        assert_eq!((lookup, channels, get), ("unknown", "unknown", "missing"));
+    }
+
+    #[test]
+    fn zero_row_upsert_reads_back_and_keeps_listed_row() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            let listed = row(ListingStatus::Listed, 128, 10, "ch-openai", "gpt-4o-mini");
+            catalog.upsert(&listed).await.expect("seed");
+            for ddl in [
+                "CREATE SEQUENCE skip_hits MINVALUE 0 START WITH 0",
+                "SELECT setval('skip_hits', 0, true)",
+                "CREATE FUNCTION skip_catalog_write() RETURNS trigger AS $$ BEGIN PERFORM nextval('skip_hits'); RETURN NULL; END; $$ LANGUAGE plpgsql",
+                "CREATE TRIGGER catalog_skip_write BEFORE INSERT OR UPDATE ON catalog FOR EACH ROW EXECUTE FUNCTION skip_catalog_write()",
+            ] {
+                sqlx::query(ddl).execute(&catalog.pool).await.expect("ddl");
+            }
+            catalog.upsert(&listed).await.expect("already matching");
+            assert_eq!(skip_hits(&catalog.pool).await, 1);
+            assert_eq!(catalog.get(&listed.model).await.expect("kept"), listed);
+
+            let delisted = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
+            let error = catalog.upsert(&delisted).await.expect_err("stale");
+            assert!(matches!(error, StoreError::Database(_)));
+            assert!(format!("{error:?}").contains("upsert did not reach the target state"));
+            assert_eq!(skip_hits(&catalog.pool).await, 3);
+            assert_eq!(catalog.get(&listed.model).await.expect("still"), listed);
+            let route = route_of(&listed);
+            assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
+            assert_eq!(catalog.channels(&listed.model).await.expect("ch"), [route]);
+
+            let missing = row(ListingStatus::Listed, 64, 15, "ch-openai", "ghost-model");
+            let error = catalog.upsert(&missing).await.expect_err("missing");
+            assert_eq!(failure(&error), "missing");
+            assert_eq!(skip_hits(&catalog.pool).await, 5);
+            let absent = catalog.get(&missing.model).await.expect_err("absent");
+            assert_eq!(failure(&absent), "missing");
+        });
+    }
+
+    #[test]
+    fn final_fetch_commits_matching_target_and_rolls_back_misses() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            let target = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
+            let mut tx = catalog.pool.begin().await.expect("begin");
+            insert_raw(&mut tx, &target).await;
+            finish_missed(tx, Some(&target), &target).await.expect("ok");
+            assert_eq!(catalog.get(&target.model).await.expect("saved"), target);
+
+            let stale = row(ListingStatus::Listed, 128, 10, "ch-openai", "gpt-4o-mini");
+            let sentinel = row(ListingStatus::Listed, 64, 5, "ch-openai", "sentinel-model");
+            for (read, expect_stale) in [(None, false), (Some(stale), true)] {
+                let mut conn = catalog.pool.acquire().await.expect("acquire");
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("pid");
+                let mut tx = conn.begin().await.expect("begin");
+                sqlx::query("SELECT pg_advisory_xact_lock($1, 1)")
+                    .bind(pid)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("lock");
+                insert_raw(&mut tx, &sentinel).await;
+                let err = finish_missed(tx, read.as_ref(), &target)
+                    .await
+                    .expect_err("err");
+                let stale_msg =
+                    format!("{err:?}").contains("upsert did not reach the target state");
+                assert_eq!(
+                    (
+                        matches!(err, StoreError::Database(_)),
+                        matches!(err, StoreError::NotFound),
+                        stale_msg
+                    ),
+                    (expect_stale, !expect_stale, expect_stale)
+                );
+                let released: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, 1)")
+                    .bind(pid)
+                    .fetch_one(&catalog.pool)
+                    .await
+                    .expect("try lock");
+                assert!(released);
+                drop(conn);
+                let rolled = catalog.get(&sentinel.model).await.expect_err("rolled back");
+                assert_eq!(failure(&rolled), "missing");
+            }
+        });
+    }
+
+    #[test]
+    fn nul_model_id_is_treated_as_miss_before_binding() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            let listed = row(ListingStatus::Listed, 128, 10, "ch-openai", "gpt-4o-mini");
+            catalog.upsert(&listed).await.expect("seed");
+            let route = route_of(&listed);
+            assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
+            assert_eq!(catalog.channels(&listed.model).await.expect("ch"), [route]);
+            for raw in ["\0", "gpt-4o-mini\0", "gpt-4o\0mini"] {
+                assert_nul_miss(&catalog, raw).await;
+            }
+            sqlx::query("DROP TABLE catalog")
+                .execute(&catalog.pool)
+                .await
+                .expect("drop");
+            assert_nul_miss(&catalog, "gpt-4o\0mini").await;
+            let err = catalog.lookup(&listed.model).await.expect_err("db");
+            assert_eq!(rejection(&err), "storage");
         });
     }
 }
