@@ -117,6 +117,25 @@ impl PostgresCatalog {
     pub async fn get(&self, model: &ModelId) -> Result<CatalogRecord, StoreError> {
         fetch(&self.pool, model).await?.ok_or(StoreError::NotFound)
     }
+
+    /// 按模型原文升序（`COLLATE "C"`）列出当前已上架（[`ListingStatus::Listed`]）的目录行。
+    ///
+    /// 已下架行不返回；目录为空或仅有已下架行时返回空列表。
+    ///
+    /// # Errors
+    ///
+    /// 读到无法识别的状态时返回 [`StoreError::UnknownStatus`]。时间放不进范围时返回 [`StoreError::ClockOutOfRange`]。token 数不合法时返回 [`StoreError::InvalidMaxOutputTokens`]。数据库失败时返回 [`StoreError::Database`]。
+    pub async fn list_listed(&self) -> Result<Vec<CatalogRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT model, channel, status, max_output_tokens, updated_at \
+             FROM catalog WHERE status IS DISTINCT FROM 'delisted' \
+             ORDER BY model COLLATE \"C\" ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database)?;
+        rows.iter().map(decode_row).collect()
+    }
 }
 
 impl Catalog for PostgresCatalog {
@@ -210,23 +229,11 @@ async fn finish_missed(
     }
 }
 
-async fn fetch<'e, E>(executor: E, model: &ModelId) -> Result<Option<CatalogRecord>, StoreError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
-    if model.0.contains('\0') {
-        return Ok(None);
-    }
-    let row = sqlx::query("SELECT model, channel, status, max_output_tokens, updated_at FROM catalog WHERE model = $1")
-    .bind(model.0.as_str())
-    .fetch_optional(executor)
-    .await
-    .map_err(database)?;
-    let Some(row) = row else { return Ok(None) };
+fn decode_row(row: &sqlx::postgres::PgRow) -> Result<CatalogRecord, StoreError> {
     let status: String = row.try_get("status").map_err(database)?;
     let tokens: i64 = row.try_get("max_output_tokens").map_err(database)?;
     let updated_at: i64 = row.try_get("updated_at").map_err(database)?;
-    Ok(Some(CatalogRecord {
+    Ok(CatalogRecord {
         model: ModelId(row.try_get("model").map_err(database)?),
         channel: ChannelId(row.try_get("channel").map_err(database)?),
         status: match status.as_str() {
@@ -234,9 +241,29 @@ where
             "delisted" => ListingStatus::Delisted,
             _ => return Err(StoreError::UnknownStatus),
         },
-        max_output_tokens: u64::try_from(tokens).map_err(|_| StoreError::InvalidMaxOutputTokens)?,
+        max_output_tokens: u64::try_from(tokens)
+            .ok()
+            .filter(|&count| count != 0)
+            .ok_or(StoreError::InvalidMaxOutputTokens)?,
         updated_at: UnixMillis(u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?),
-    }))
+    })
+}
+
+async fn fetch<'e, E>(executor: E, model: &ModelId) -> Result<Option<CatalogRecord>, StoreError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    if model.0.contains('\0') {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT model, channel, status, max_output_tokens, updated_at FROM catalog WHERE model = $1",
+    )
+    .bind(model.0.as_str())
+    .fetch_optional(executor)
+    .await
+    .map_err(database)?;
+    row.as_ref().map(decode_row).transpose()
 }
 
 fn database(error: sqlx::Error) -> StoreError {
@@ -545,6 +572,156 @@ mod tests {
             assert_nul_miss(&catalog, "gpt-4o\0mini").await;
             let err = catalog.lookup(&listed.model).await.expect_err("db");
             assert_eq!(rejection(&err), "storage");
+        });
+    }
+
+    #[test]
+    fn lists_only_listed_models_in_stable_ascending_order() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            assert_eq!(catalog.list_listed().await.expect("empty"), Vec::new());
+
+            let delisted_a = row(ListingStatus::Delisted, 100, 1, "ch-a", "only-delisted-a");
+            let delisted_b = row(ListingStatus::Delisted, 200, 2, "ch-b", "b-delisted");
+            catalog.upsert(&delisted_a).await.expect("delisted a");
+            catalog.upsert(&delisted_b).await.expect("delisted b");
+            assert_eq!(
+                catalog.list_listed().await.expect("only delisted"),
+                Vec::new()
+            );
+
+            let r_o1 = row(ListingStatus::Listed, 4096, 10, "ch-o", "o1-mini");
+            let r_gpt_mini = row(ListingStatus::Listed, 2048, 11, "ch-a", "gpt-4o-mini");
+            let r_under = row(ListingStatus::Listed, 512, 12, "ch-u", "a_model");
+            let r_upper = row(ListingStatus::Listed, 1024, 13, "ch-g", "GPT-4o-mini");
+            let r_gpt = row(ListingStatus::Listed, 8192, 14, "ch-a", "gpt-4o");
+            let r_dash = row(ListingStatus::Listed, 256, 15, "ch-d", "a-model");
+            let r_claude = row(ListingStatus::Listed, 4096, 16, "ch-c", "claude-3-5-sonnet");
+            let r_del_z = row(ListingStatus::Delisted, 64, 17, "ch-z", "Z-delisted");
+            for item in [
+                &r_o1,
+                &r_gpt_mini,
+                &r_del_z,
+                &r_under,
+                &r_upper,
+                &r_gpt,
+                &r_dash,
+                &r_claude,
+            ] {
+                catalog.upsert(item).await.expect("seed");
+            }
+
+            let expected = vec![
+                r_upper.clone(),
+                r_dash.clone(),
+                r_under.clone(),
+                r_claude.clone(),
+                r_gpt.clone(),
+                r_gpt_mini.clone(),
+                r_o1.clone(),
+            ];
+            let first = catalog.list_listed().await.expect("first");
+            let second = catalog.list_listed().await.expect("second");
+            assert_eq!(first, expected);
+            assert_eq!(second, first);
+
+            let delist_gpt = row(ListingStatus::Delisted, 8192, 20, "ch-a", "gpt-4o");
+            let relist_b = row(ListingStatus::Listed, 300, 21, "ch-relisted", "b-delisted");
+            catalog.upsert(&delist_gpt).await.expect("delist gpt");
+            catalog.upsert(&relist_b).await.expect("relist b");
+            assert_eq!(
+                catalog.list_listed().await.expect("after transitions"),
+                vec![r_upper, r_dash, r_under, relist_b, r_claude, r_gpt_mini, r_o1]
+            );
+            assert_eq!(
+                catalog.get(&delist_gpt.model).await.expect("get"),
+                delist_gpt
+            );
+
+            sqlx::query("DROP TABLE catalog")
+                .execute(&catalog.pool)
+                .await
+                .expect("drop");
+            assert!(matches!(
+                catalog.list_listed().await,
+                Err(StoreError::Database(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn list_listed_propagates_corrupted_row_errors() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            for ddl in [
+                "ALTER TABLE catalog DROP CONSTRAINT catalog_status_check",
+                "ALTER TABLE catalog DROP CONSTRAINT catalog_max_output_tokens_check",
+                "ALTER TABLE catalog DROP CONSTRAINT catalog_updated_at_check",
+            ] {
+                sqlx::query(ddl).execute(&catalog.pool).await.expect("ddl");
+            }
+            let valid = row(ListingStatus::Listed, 128, 10, "ch-openai", "a-valid");
+            catalog.upsert(&valid).await.expect("seed valid");
+
+            let bad_insert = "INSERT INTO catalog (model, channel, status, max_output_tokens, updated_at) VALUES ($1, 'ch-bad', $2, $3, $4)";
+            sqlx::query(bad_insert)
+                .bind("z-bad-status")
+                .bind("archived")
+                .bind(128_i64)
+                .bind(10_i64)
+                .execute(&catalog.pool)
+                .await
+                .expect("bad status");
+            assert!(matches!(
+                catalog.list_listed().await,
+                Err(StoreError::UnknownStatus)
+            ));
+            sqlx::query("DELETE FROM catalog WHERE model = 'z-bad-status'")
+                .execute(&catalog.pool)
+                .await
+                .expect("clean status");
+
+            for bad_tokens in [0_i64, -1_i64] {
+                sqlx::query(bad_insert)
+                    .bind("z-bad-tokens")
+                    .bind("listed")
+                    .bind(bad_tokens)
+                    .bind(10_i64)
+                    .execute(&catalog.pool)
+                    .await
+                    .expect("bad tokens");
+                assert!(matches!(
+                    catalog.list_listed().await,
+                    Err(StoreError::InvalidMaxOutputTokens)
+                ));
+                assert!(matches!(
+                    catalog.get(&ModelId("z-bad-tokens".to_owned())).await,
+                    Err(StoreError::InvalidMaxOutputTokens)
+                ));
+                sqlx::query("DELETE FROM catalog WHERE model = 'z-bad-tokens'")
+                    .execute(&catalog.pool)
+                    .await
+                    .expect("clean tokens");
+            }
+
+            sqlx::query(bad_insert)
+                .bind("z-bad-clock")
+                .bind("listed")
+                .bind(128_i64)
+                .bind(-1_i64)
+                .execute(&catalog.pool)
+                .await
+                .expect("bad clock");
+            assert!(matches!(
+                catalog.list_listed().await,
+                Err(StoreError::ClockOutOfRange)
+            ));
+            sqlx::query("DELETE FROM catalog WHERE model = 'z-bad-clock'")
+                .execute(&catalog.pool)
+                .await
+                .expect("clean clock");
+
+            assert_eq!(catalog.list_listed().await.expect("recovered"), vec![valid]);
         });
     }
 }
