@@ -9,6 +9,7 @@ use crate::StoreError;
 /// `Qiniu` 是七牛云。接口地址和适配器由类型内置，调用方不能另选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelKind {
+    /// 七牛云渠道，内置公开接口地址与抓取适配器。
     Qiniu,
 }
 
@@ -17,7 +18,9 @@ pub enum ChannelKind {
 /// `QiniuDiscount` 是七牛云折扣抓取。`QiniuModelList` 是七牛云模型清单抓取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdapterId {
+    /// 七牛云折扣抓取适配器标识。
     QiniuDiscount,
+    /// 七牛云模型清单抓取适配器标识。
     QiniuModelList,
 }
 
