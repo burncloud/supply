@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
 
 use kernel::model::{ChannelId, ModelId, UnixMillis};
 use sqlx::migrate::{Migration, MigrationType, Migrator};
@@ -23,7 +25,7 @@ pub enum ListingStatus {
 /// 目录表的一行：模型原文、渠道原文、上架状态、最大输出 token 数、调用方传入的更新时间。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRecord {
-    /// 调用方传入的模型标识原文，也是主键。
+    /// 官网模型名，与渠道标识组成主键。
     pub model: ModelId,
     /// 该模型路由到的渠道标识原文。
     pub channel: ChannelId,
@@ -37,16 +39,83 @@ pub struct CatalogRecord {
 
 const MIGRATION_TABLE: &str = "_supply_sqlx_migrations";
 
-/// `catalog` 表。一个模型对应一个渠道。
+type Names = BTreeMap<String, BTreeMap<String, ModelId>>;
+
+/// Exact local bindings verified before the gateway starts. A signed feed can
+/// withdraw a matching entry but cannot change the model loaded by that process.
+#[derive(Clone, Debug)]
+pub struct LocalModels {
+    channels: Vec<String>,
+    public: Vec<String>,
+    loaded: Vec<String>,
+}
+
+impl LocalModels {
+    /// Unrestricted catalog for deployments without declared local engines.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            channels: Vec::new(),
+            public: Vec::new(),
+            loaded: Vec::new(),
+        }
+    }
+
+    /// Build unique channel, public name, and loaded alias triples.
+    #[must_use]
+    pub fn new(pairs: BTreeMap<String, (String, String)>) -> Self {
+        let mut pins = Self::empty();
+        for (channel, (public, loaded)) in pairs {
+            pins.channels.push(channel);
+            pins.public.push(public);
+            pins.loaded.push(loaded);
+        }
+        pins
+    }
+
+    /// Parallel arrays for the same PostgreSQL join in listing and limit queries.
+    #[must_use]
+    pub fn columns(&self) -> (&[String], &[String], &[String]) {
+        (&self.channels, &self.public, &self.loaded)
+    }
+}
+
+/// `catalog` 表。每个官网模型可由多个渠道独立上架。
 pub struct PostgresCatalog {
     pool: sqlx::PgPool,
+    names: Option<Arc<Names>>,
+    engines: LocalModels,
 }
 
 impl PostgresCatalog {
     /// 使用已经连上的池。调用方接着执行 [`Self::migrate`]。
     #[must_use]
     pub const fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            names: None,
+            engines: LocalModels::empty(),
+        }
+    }
+
+    /// Filter conflicting engine mappings before taking the first route.
+    #[must_use]
+    pub fn with_local_models(mut self, engines: LocalModels) -> Self {
+        self.engines = engines;
+        self
+    }
+
+    /// Attach an immutable provider-name map to this reader. It cannot create or publish a listing.
+    /// The map is keyed first by channel and then by exact public model name.
+    /// Static aliases apply only to unmanaged channels. A complete signed snapshot owns all
+    /// names on its channel, including removal. An absent signed row never falls back.
+    #[must_use]
+    pub fn with_upstream_names(
+        mut self,
+        names: BTreeMap<String, BTreeMap<String, ModelId>>,
+    ) -> Self {
+        self.names = Some(Arc::new(names));
+        self
     }
 
     /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。
@@ -57,21 +126,42 @@ impl PostgresCatalog {
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        let mut migrator = Migrator::with_migrations(vec![Migration::new(
-            1,
-            "catalog".into(),
-            MigrationType::Simple,
-            include_str!("../migrations/0001_catalog.sql").into_sql_str(),
-            false,
-        )]);
+        let mut migrator = Migrator::with_migrations(vec![
+            Migration::new(
+                1,
+                "catalog".into(),
+                MigrationType::Simple,
+                include_str!("../migrations/0001_catalog.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                2,
+                "catalog channels".into(),
+                MigrationType::Simple,
+                include_str!("../migrations/0002_catalog_channels.sql").into_sql_str(),
+                false,
+            ),
+        ]);
         migrator.dangerous_set_table_name(MIGRATION_TABLE);
         migrator
+            .run(&self.pool)
+            .await
+            .map_err(|error| StoreError::Migrate(Box::new(error)))?;
+        let mut names = Migrator::with_migrations(vec![Migration::new(
+            1,
+            "signed route names".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0001_route_names.sql").into_sql_str(),
+            false,
+        )]);
+        names.dangerous_set_table_name("_supply_names_sqlx_migrations");
+        names
             .run(&self.pool)
             .await
             .map_err(|error| StoreError::Migrate(Box::new(error)))
     }
 
-    /// 插入或覆盖一行。上架和下架都走这里。`max_output_tokens` 必须大于 0。
+    /// 按官网模型和渠道插入或覆盖一行。上架和下架都走这里。`max_output_tokens` 必须大于 0。
     ///
     /// # Errors
     ///
@@ -79,11 +169,23 @@ impl PostgresCatalog {
     pub async fn upsert(&self, record: &CatalogRecord) -> Result<(), StoreError> {
         let (tokens, updated_at, status) = column_values(record)?;
         let mut tx = self.pool.begin().await.map_err(database)?;
+        sqlx::query("LOCK TABLE catalog IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        let allowed:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM catalog_feed_channels WHERE channel=$1)
+            OR EXISTS(SELECT FROM catalog c WHERE c.channel=$1 AND c.model=$2 AND c.max_output_tokens=$3
+               AND ($4='delisted' OR EXISTS(SELECT FROM catalog_feed_names n WHERE n.channel=$1 AND n.model=$2)))")
+          .bind(&record.channel.0).bind(&record.model.0).bind(tokens).bind(status)
+          .fetch_one(&mut *tx).await.map_err(database)?;
+        if !allowed {
+            return Err(StoreError::NotFound);
+        }
         for _ in 0..2 {
             let rows = sqlx::query(
                 "INSERT INTO catalog (model, channel, status, max_output_tokens, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (model) DO UPDATE \
-                 SET channel = EXCLUDED.channel, status = EXCLUDED.status, \
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (model, channel) DO UPDATE \
+                 SET status = EXCLUDED.status, \
                  max_output_tokens = EXCLUDED.max_output_tokens, updated_at = EXCLUDED.updated_at",
             )
             .bind(record.model.0.as_str())
@@ -96,7 +198,7 @@ impl PostgresCatalog {
             .map_err(database)?
             .rows_affected();
             let read = if rows == 0 {
-                fetch(&mut *tx, &record.model).await?
+                fetch(&mut *tx, &record.model, Some(&record.channel)).await?
             } else {
                 None
             };
@@ -105,20 +207,22 @@ impl PostgresCatalog {
                 return Ok(());
             }
         }
-        let missed = fetch(&mut *tx, &record.model).await?;
+        let missed = fetch(&mut *tx, &record.model, Some(&record.channel)).await?;
         finish_missed(tx, missed.as_ref(), record).await
     }
 
-    /// 按 `ModelId` 精确读取一行，包括已下架。
+    /// 按 `ModelId` 精确读取更新时间最新的一行，包括已下架。同一时间按渠道标识升序取首行。
     ///
     /// # Errors
     ///
     /// 没有这一行时返回 [`StoreError::NotFound`]。读到无法识别的状态时返回 [`StoreError::UnknownStatus`]。时间放不进范围时返回 [`StoreError::ClockOutOfRange`]。token 数不合法时返回 [`StoreError::InvalidMaxOutputTokens`]。数据库失败时返回 [`StoreError::Database`]。
     pub async fn get(&self, model: &ModelId) -> Result<CatalogRecord, StoreError> {
-        fetch(&self.pool, model).await?.ok_or(StoreError::NotFound)
+        fetch(&self.pool, model, None)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
-    /// 按模型原文升序（`COLLATE "C"`）列出当前已上架（[`ListingStatus::Listed`]）的目录行。
+    /// 按模型原文和渠道标识升序（`COLLATE "C"`）列出当前已上架（[`ListingStatus::Listed`]）的目录行。
     ///
     /// 已下架行不返回；目录为空或仅有已下架行时返回空列表。
     ///
@@ -128,9 +232,14 @@ impl PostgresCatalog {
     pub async fn list_listed(&self) -> Result<Vec<CatalogRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT model, channel, status, max_output_tokens, updated_at \
-             FROM catalog WHERE status IS DISTINCT FROM 'delisted' \
-             ORDER BY model COLLATE \"C\" ASC",
+             FROM catalog LEFT JOIN catalog_feed_channels AS f USING(channel) LEFT JOIN catalog_feed_names AS n USING(channel,model)
+             LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) e(ch, label, loaded) ON e.ch=channel
+             WHERE (e.ch IS NULL OR (e.label=model AND (n.upstream IS NULL OR e.loaded=n.upstream))) AND status IS DISTINCT FROM 'delisted' AND (f.revision IS NULL OR n.upstream IS NOT NULL) \
+             ORDER BY model COLLATE \"C\" ASC, channel COLLATE \"C\" ASC",
         )
+        .bind(&self.engines.channels)
+        .bind(&self.engines.public)
+        .bind(&self.engines.loaded)
         .fetch_all(&self.pool)
         .await
         .map_err(database)?;
@@ -145,7 +254,14 @@ impl Catalog for PostgresCatalog {
         &self,
         model: &ModelId,
     ) -> impl Future<Output = Result<ModelRoute, CatalogError<Self::Error>>> + Send {
-        listed_route(self.pool.clone(), model.clone())
+        let routes = listed_routes(
+            self.pool.clone(),
+            self.names.clone(),
+            self.engines.clone(),
+            model.clone(),
+            Some(1),
+        );
+        async move { routes.await?.into_iter().next().ok_or_else(unknown) }
     }
 }
 
@@ -156,24 +272,71 @@ impl Listings for PostgresCatalog {
         &self,
         model: &ModelId,
     ) -> impl Future<Output = Result<Vec<ModelRoute>, CatalogError<Self::Error>>> + Send {
-        let route = listed_route(self.pool.clone(), model.clone());
-        async move { route.await.map(|found| vec![found]) }
+        listed_routes(
+            self.pool.clone(),
+            self.names.clone(),
+            self.engines.clone(),
+            model.clone(),
+            None,
+        )
     }
 }
 
-async fn listed_route(
+const fn unknown() -> CatalogError<StoreError> {
+    CatalogError::Rejected(CatalogRejection::UnknownModel)
+}
+
+async fn listed_routes(
     pool: sqlx::PgPool,
+    names: Option<Arc<Names>>,
+    engines: LocalModels,
     model: ModelId,
-) -> Result<ModelRoute, CatalogError<StoreError>> {
-    match fetch(&pool, &model).await {
-        Ok(Some(record)) if record.status == ListingStatus::Listed => Ok(ModelRoute {
-            upstream_model: record.model.clone(),
-            model: record.model,
-            channel: record.channel,
-        }),
-        Ok(_) => Err(CatalogError::Rejected(CatalogRejection::UnknownModel)),
-        Err(error) => Err(CatalogError::Storage(error)),
+    limit: Option<i64>,
+) -> Result<Vec<ModelRoute>, CatalogError<StoreError>> {
+    if model.0.contains('\0') {
+        return Err(unknown());
     }
+    let rows = sqlx::query(
+        "SELECT model, channel, status, max_output_tokens, updated_at, n.upstream
+         FROM catalog LEFT JOIN catalog_feed_channels AS f USING(channel)
+         LEFT JOIN catalog_feed_names AS n USING(channel,model)
+         LEFT JOIN unnest($3::text[], $4::text[], $5::text[]) e(ch, label, loaded) ON e.ch=channel
+         WHERE (e.ch IS NULL OR (e.label=model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+           AND model = $1 AND status IS DISTINCT FROM 'delisted'
+           AND (f.revision IS NULL OR n.upstream IS NOT NULL)
+         ORDER BY channel COLLATE \"C\" ASC LIMIT $2",
+    )
+    .bind(&model.0)
+    .bind(limit)
+    .bind(&engines.channels)
+    .bind(&engines.public)
+    .bind(&engines.loaded)
+    .fetch_all(&pool)
+    .await
+    .map_err(|err| CatalogError::Storage(database(err)))?;
+    if rows.is_empty() {
+        return Err(unknown());
+    }
+    rows.iter()
+        .map(|row| {
+            let record = decode_row(row).map_err(CatalogError::Storage)?;
+            let configured = names
+                .as_ref()
+                .and_then(|map| map.get(&record.channel.0))
+                .and_then(|map| map.get(&record.model.0));
+            let signed = row
+                .try_get::<Option<String>, _>("upstream")
+                .map_err(|err| CatalogError::Storage(database(err)))?
+                .map(ModelId);
+            Ok(ModelRoute {
+                upstream_model: signed
+                    .or_else(|| configured.cloned())
+                    .unwrap_or_else(|| record.model.clone()),
+                model: record.model,
+                channel: record.channel,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +412,11 @@ fn decode_row(row: &sqlx::postgres::PgRow) -> Result<CatalogRecord, StoreError> 
     })
 }
 
-async fn fetch<'e, E>(executor: E, model: &ModelId) -> Result<Option<CatalogRecord>, StoreError>
+async fn fetch<'e, E>(
+    executor: E,
+    model: &ModelId,
+    channel: Option<&ChannelId>,
+) -> Result<Option<CatalogRecord>, StoreError>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
@@ -257,9 +424,12 @@ where
         return Ok(None);
     }
     let row = sqlx::query(
-        "SELECT model, channel, status, max_output_tokens, updated_at FROM catalog WHERE model = $1",
+        "SELECT model, channel, status, max_output_tokens, updated_at FROM catalog WHERE model = $1
+         AND ($2::text IS NULL OR channel = $2)
+         ORDER BY updated_at DESC, channel COLLATE \"C\" ASC LIMIT 1",
     )
     .bind(model.0.as_str())
+    .bind(channel.map(|id| id.0.as_str()))
     .fetch_optional(executor)
     .await
     .map_err(database)?;
@@ -332,6 +502,113 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_an_existing_catalog_preserves_each_channel_and_its_state() {
+        use sqlx::migrate::{Migration, MigrationType, Migrator};
+        use sqlx::SqlSafeStr;
+
+        runtime().block_on(async {
+            let pool = crate::testdb::schema_pool(&crate::testdb::database_url()).await;
+            let mut legacy = Migrator::with_migrations(vec![Migration::new(
+                1,
+                "catalog".into(),
+                MigrationType::Simple,
+                include_str!("../migrations/0001_catalog.sql").into_sql_str(),
+                false,
+            )]);
+            legacy.dangerous_set_table_name(super::MIGRATION_TABLE);
+            legacy.run(&pool).await.expect("v1");
+            let old = row(ListingStatus::Listed, 128, 10, "ch-z", "gpt-4o-mini");
+            let mut tx = pool.begin().await.expect("begin");
+            insert_raw(&mut tx, &old).await;
+            tx.commit().await.expect("legacy row");
+            let catalog = PostgresCatalog::new(pool);
+            catalog.migrate().await.expect("upgrade");
+            catalog.migrate().await.expect("repeat");
+            assert_eq!(catalog.get(&old.model).await.expect("migrated"), old);
+
+            let mut new = row(ListingStatus::Listed, 4096, 20, "ch-a", "gpt-4o-mini");
+            catalog.upsert(&new).await.expect("add");
+            assert_eq!(
+                catalog.channels(&old.model).await.expect("both"),
+                [route_of(&new), route_of(&old)]
+            );
+            assert_eq!(
+                catalog.list_listed().await.expect("list"),
+                [new.clone(), old.clone()]
+            );
+            assert_eq!(
+                catalog.lookup(&old.model).await.expect("single"),
+                route_of(&new)
+            );
+            new.status = ListingStatus::Delisted;
+            new.updated_at = UnixMillis(21);
+            catalog.upsert(&new).await.expect("delist one");
+            assert_eq!(
+                catalog.channels(&old.model).await.expect("other"),
+                [route_of(&old)]
+            );
+            assert_eq!(
+                catalog.lookup(&old.model).await.expect("single"),
+                route_of(&old)
+            );
+            assert_eq!(
+                catalog.list_listed().await.expect("list"),
+                std::slice::from_ref(&old)
+            );
+            let mut retired = old.clone();
+            retired.status = ListingStatus::Delisted;
+            catalog.upsert(&retired).await.expect("delist all");
+            assert_eq!(
+                rejection(&catalog.channels(&old.model).await.expect_err("none")),
+                "unknown"
+            );
+            assert_eq!(
+                rejection(&catalog.lookup(&old.model).await.expect_err("none")),
+                "unknown"
+            );
+            assert_eq!(catalog.get(&old.model).await.expect("latest"), new);
+            catalog.upsert(&old).await.expect("relist");
+            assert_eq!(
+                catalog.channels(&old.model).await.expect("relisted"),
+                [route_of(&old)]
+            );
+        });
+    }
+
+    #[test]
+    fn concurrent_listing_preserves_different_channels_for_the_same_model() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            let mut jobs = Vec::new();
+            for index in 0..8 {
+                let connection = PostgresCatalog::new(catalog.pool.clone());
+                jobs.push(tokio::spawn(async move {
+                    let listing = row(
+                        ListingStatus::Listed,
+                        1,
+                        index,
+                        &format!("ch-{index}"),
+                        "model",
+                    );
+                    connection.upsert(&listing).await.expect("list");
+                    route_of(&listing)
+                }));
+            }
+            let mut expected = Vec::new();
+            for task in jobs {
+                expected.push(task.await.expect("writer"));
+            }
+            assert_eq!(
+                catalog
+                    .channels(&ModelId("model".into()))
+                    .await
+                    .expect("all"),
+                expected
+            );
+        });
+    }
+
+    #[test]
     fn zero_row_listed_readback_is_not_delisted() {
         let listed = row(ListingStatus::Listed, 1, 1, "ch-openai", "gpt-4o-mini");
         let delisted = CatalogRecord {
@@ -371,7 +648,7 @@ mod tests {
             assert_eq!(joined(&catalog.pool, "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name IN ('_sqlx_migrations', '_supply_sqlx_migrations') ORDER BY table_name").await, "_sqlx_migrations,_supply_sqlx_migrations");
             assert_eq!(joined(&catalog.pool, foreign).await, before);
             assert!(before.starts_with("1,occupied,true,dead,7,"), "{before}");
-            let own = joined(&catalog.pool, "SELECT version::text || ',' || description || ',' || encode(checksum, 'hex') FROM _supply_sqlx_migrations").await;
+            let own = joined(&catalog.pool, "SELECT version::text || ',' || description || ',' || encode(checksum, 'hex') FROM _supply_sqlx_migrations ORDER BY version").await;
             let mut parts = own.split(',');
             assert_eq!((parts.next(), parts.next()), (Some("1"), Some("catalog")));
             assert_ne!(parts.next(), Some("dead"));
@@ -387,7 +664,7 @@ mod tests {
                 misses.push(rejection(&catalog.channels(&ModelId(name.to_owned())).await.expect_err("miss")));
             }
             assert_eq!(misses, ["unknown"; 8]);
-            let delisted = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
+            let delisted = row(ListingStatus::Delisted, 256, 20, "ch-openai", "gpt-4o-mini");
             catalog.upsert(&delisted).await.expect("delist");
             assert_eq!(rejection(&catalog.lookup(&listed.model).await.expect_err("delisted")), "unknown");
             assert_eq!(rejection(&catalog.channels(&listed.model).await.expect_err("delisted")), "unknown");
@@ -419,6 +696,79 @@ mod tests {
                 Err(CatalogError::Storage(StoreError::Database(_))) => {}
                 other => panic!("expected storage, got {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn upstream_aliases_cannot_change_public_prices_or_publish_an_unlisted_route() {
+        runtime().block_on(async {
+            let names = [(
+                "a".into(),
+                [("public".into(), ModelId("engine-7".into()))].into(),
+            )]
+            .into();
+            let catalog = migrated().await.with_upstream_names(names);
+            let mut a = row(ListingStatus::Listed, 128, 10, "a", "public");
+            let b = row(ListingStatus::Listed, 128, 10, "b", "public");
+            catalog.upsert(&a).await.unwrap();
+            catalog.upsert(&b).await.unwrap();
+            let mut expected = route_of(&a);
+            expected.upstream_model = ModelId("engine-7".into());
+            assert_eq!(catalog.lookup(&a.model).await.unwrap(), expected);
+            assert_eq!(
+                catalog.channels(&a.model).await.unwrap(),
+                [expected.clone(), route_of(&b)]
+            );
+            assert!(matches!(
+                catalog.lookup(&expected.upstream_model).await,
+                Err(CatalogError::Rejected(_))
+            ));
+            a.status = ListingStatus::Delisted;
+            a.updated_at = UnixMillis(11);
+            catalog.upsert(&a).await.unwrap();
+            assert_eq!(catalog.channels(&a.model).await.unwrap(), [route_of(&b)]);
+        });
+    }
+
+    #[test]
+    fn signed_route_names_require_a_unique_exact_channel_binding() {
+        runtime().block_on(async {
+            let catalog = migrated().await;
+            let a = row(ListingStatus::Listed, 128, 10, "a", "public");
+            catalog.upsert(&a).await.unwrap();
+            sqlx::query("INSERT INTO catalog_feed_channels VALUES ('a',1)")
+                .execute(&catalog.pool)
+                .await
+                .unwrap();
+            assert!(catalog.channels(&a.model).await.is_err());
+            assert!(catalog.upsert(&a).await.is_err());
+            assert_eq!(
+                catalog.list_listed().await.unwrap(),
+                [] as [CatalogRecord; 0]
+            );
+            sqlx::query("INSERT INTO catalog_feed_names VALUES ('a','public','engine-3')")
+                .execute(&catalog.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                catalog.lookup(&a.model).await.unwrap().upstream_model.0,
+                "engine-3"
+            );
+            let names = [(
+                "a".into(),
+                [("public".into(), ModelId("other".into()))].into(),
+            )]
+            .into();
+            let catalog = catalog.with_upstream_names(names);
+            assert_eq!(
+                catalog.lookup(&a.model).await.unwrap().upstream_model.0,
+                "engine-3"
+            );
+            sqlx::query("DELETE FROM catalog_feed_names WHERE channel='a'")
+                .execute(&catalog.pool)
+                .await
+                .unwrap();
+            assert!(catalog.lookup(&a.model).await.is_err());
         });
     }
 
@@ -483,7 +833,7 @@ mod tests {
             assert_eq!(skip_hits(&catalog.pool).await, 1);
             assert_eq!(catalog.get(&listed.model).await.expect("kept"), listed);
 
-            let delisted = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
+            let delisted = row(ListingStatus::Delisted, 256, 20, "ch-openai", "gpt-4o-mini");
             let error = catalog.upsert(&delisted).await.expect_err("stale");
             assert!(matches!(error, StoreError::Database(_)));
             assert!(format!("{error:?}").contains("upsert did not reach the target state"));
@@ -493,10 +843,15 @@ mod tests {
             assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
             assert_eq!(catalog.channels(&listed.model).await.expect("ch"), [route]);
 
+            let missed_channel = row(ListingStatus::Delisted, 256, 20, "ch-other", "gpt-4o-mini");
+            let failed = catalog.upsert(&missed_channel).await.expect_err("missing channel");
+            assert_eq!(failure(&failed), "missing");
+            assert_eq!(catalog.lookup(&listed.model).await.expect("unchanged"), route_of(&listed));
+            assert_eq!(skip_hits(&catalog.pool).await, 5);
             let missing = row(ListingStatus::Listed, 64, 15, "ch-openai", "ghost-model");
             let error = catalog.upsert(&missing).await.expect_err("missing");
             assert_eq!(failure(&error), "missing");
-            assert_eq!(skip_hits(&catalog.pool).await, 5);
+            assert_eq!(skip_hits(&catalog.pool).await, 7);
             let absent = catalog.get(&missing.model).await.expect_err("absent");
             assert_eq!(failure(&absent), "missing");
         });
