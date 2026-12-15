@@ -86,7 +86,7 @@ impl ChannelKind {
             Self::Qiniu => AdapterId::QiniuModelList,
         }
     }
-    const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Qiniu => "qiniu",
         }
@@ -193,7 +193,7 @@ fn accept_write(
         Err(WriteMiss::Stale)
     }
 }
-fn prepare(record: &ChannelRegistration) -> Result<i64, StoreError> {
+pub(crate) fn prepare(record: &ChannelRegistration) -> Result<i64, StoreError> {
     reject_nul(&record.id.0)?;
     reject_nul(&record.account.0)?;
     reject_nul(&record.key_ref.0)?;
@@ -230,7 +230,7 @@ where
         .bind(record.id.0.as_str()).bind(record.kind.label()).bind(record.account.0.as_str()).bind(record.key_ref.0.as_str()).bind(updated_at)
         .execute(executor).await.map_err(database)?.rows_affected())
 }
-async fn fetch<'e, E>(
+pub(crate) async fn fetch<'e, E>(
     executor: E,
     id: &ChannelId,
 ) -> Result<Option<ChannelRegistration>, StoreError>
