@@ -1,6 +1,10 @@
 //! 显式启用的供应商目录和渠道准入。容量按并发请求计，配额单位由调用方定义。
 //! 使用数据库时钟，只有尚未派发的预留可以自动过期。
 
+mod admission;
+mod binding;
+pub use admission::{Request, State};
+
 use kernel::model::ChannelId;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{PgPool, Row, SqlSafeStr};

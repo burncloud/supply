@@ -1,6 +1,7 @@
+mod bound;
 use kernel::model::{ChannelId, UnixMillis};
 
-use super::{Control, Limits, Platform, Supplier};
+use super::{Blocked, Control, Error, Limits, Platform, Request, State, Supplier};
 use crate::{testdb, Account, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef};
 
 const END: i64 = i64::MAX;
@@ -10,6 +11,14 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+fn request(name: &str) -> Request {
+    Request {
+        channel: ChannelId("lab".into()),
+        customer: "customer".into(),
+        request: name.into(),
+    }
 }
 
 fn supplier() -> Supplier {
@@ -33,7 +42,7 @@ fn platform() -> Platform {
 
 fn limits() -> Limits {
     Limits {
-        channel: ChannelId("lab".into()),
+        channel: request("a").channel,
         platform_id: "site".into(),
         enabled: true,
         physical: Some(3),
@@ -46,12 +55,83 @@ fn limits() -> Limits {
 
 fn registration() -> ChannelRegistration {
     ChannelRegistration {
-        id: ChannelId("lab".into()),
+        id: request("a").channel,
         kind: ChannelKind::Qiniu,
         account: Account("billing-account".into()),
         key_ref: KeyRef("test-reference".into()),
         updated_at: UnixMillis(1),
     }
+}
+
+async fn open() -> Control {
+    let pool = testdb::schema_pool(&testdb::database_url()).await;
+    let registry = ChannelRegistry::new(pool.clone());
+    registry.migrate().await.unwrap();
+    registry.upsert(&registration()).await.unwrap();
+    let c = Control::new(pool);
+    c.migrate().await.unwrap();
+    c
+}
+
+async fn ready(policy: &Limits) -> Control {
+    let control = open().await;
+    control.supplier(&supplier()).await.unwrap();
+    control.platform(&platform()).await.unwrap();
+    control.configure(policy).await.unwrap();
+    control
+}
+
+#[test]
+fn old_registry_and_new_migrations_coexist_and_preserve_ownership() {
+    runtime().block_on(async {
+        let control = open().await;
+        control.migrate().await.unwrap();
+        let legacy = ChannelRegistry::new(control.pool.clone());
+        legacy.migrate().await.unwrap();
+        let existing = registration();
+        assert_eq!(legacy.get(&existing.id).await.unwrap(), existing);
+        assert_eq!(
+            control.status(&existing.id).await.unwrap().blocked,
+            Some(Blocked::RegisteredOnly)
+        );
+        assert_eq!(control.platform(&platform()).await, Err(Error::Missing));
+        assert_eq!(control.configure(&limits()).await, Err(Error::Missing));
+        let mut vendor = supplier();
+        control.supplier(&vendor).await.unwrap();
+        control.supplier(&vendor).await.unwrap();
+        vendor.owner_id = "different".into();
+        assert_eq!(control.supplier(&vendor).await, Err(Error::Conflict));
+        vendor.revision = 2;
+        control.supplier(&vendor).await.unwrap();
+        assert_eq!(control.supplier(&supplier()).await, Err(Error::Conflict));
+        assert_eq!(control.get_supplier("vendor").await.unwrap(), vendor);
+        let mut site = platform();
+        control.platform(&site).await.unwrap();
+        control.platform(&site).await.unwrap();
+        site.revision = 2;
+        site.supplier_id = "other".into();
+        control
+            .supplier(&Supplier {
+                id: "other".into(),
+                ..supplier()
+            })
+            .await
+            .unwrap();
+        assert_eq!(control.platform(&site).await, Err(Error::Conflict));
+        assert_eq!(control.get_platform("site").await.unwrap(), platform());
+        let mut policy = limits();
+        control.configure(&policy).await.unwrap();
+        control.configure(&policy).await.unwrap();
+        policy.quota = Some(0);
+        assert_eq!(control.configure(&policy).await, Err(Error::Conflict));
+        policy.platform_id = "unbound".into();
+        policy.revision = 2;
+        assert_eq!(control.configure(&policy).await, Err(Error::Conflict));
+        assert_eq!(
+            control.status(&existing.id).await.unwrap().limits,
+            Some(limits())
+        );
+    });
 }
 
 #[test]
@@ -111,5 +191,7 @@ fn old_unresolved_reservations_are_not_rebound_during_migration() {
         .await
         .unwrap();
         assert!(unbound);
+        assert_eq!(c.state(&request("legacy")).await, Ok(State::Running));
+        assert_eq!(c.settle(&request("legacy"), 1).await, Ok(State::Settled(1)));
     });
 }
