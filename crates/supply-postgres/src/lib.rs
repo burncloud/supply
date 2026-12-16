@@ -7,4 +7,4 @@ mod store;
 mod testdb;
 
 pub use error::StoreError;
-pub use store::{CatalogRecord, ListingStatus, PostgresCatalog};
+pub use store::{CatalogRecord, ListingStatus, LocalModels, PostgresCatalog};
