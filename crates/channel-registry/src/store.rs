@@ -250,11 +250,13 @@ where
     let kind: String = row.try_get("kind").map_err(database)?;
     let updated_at: i64 = row.try_get("updated_at").map_err(database)?;
     Ok(Some(ChannelRegistration {
-        id: ChannelId(row.try_get("id").map_err(database)?),
+        id: ChannelId::new(row.try_get("id").map_err(database)?),
         kind: parse_kind(&kind)?,
         account: Account(row.try_get("account").map_err(database)?),
         key_ref: KeyRef(row.try_get("key_ref").map_err(database)?),
-        updated_at: UnixMillis(u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?),
+        updated_at: UnixMillis::new(
+            u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?,
+        ),
     }))
 }
 async fn finish_rejected(
@@ -292,11 +294,11 @@ mod tests {
     use sqlx::Connection;
     fn registration(id: &str, account: &str, key_ref: &str, at: u64) -> ChannelRegistration {
         ChannelRegistration {
-            id: ChannelId(id.to_owned()),
+            id: ChannelId::new(id.to_owned()),
             kind: ChannelKind::Qiniu,
             account: Account(account.to_owned()),
             key_ref: KeyRef(key_ref.to_owned()),
-            updated_at: UnixMillis(at),
+            updated_at: UnixMillis::new(at),
         }
     }
     fn failure(error: &StoreError) -> &'static str {
@@ -604,7 +606,7 @@ mod tests {
             let read = registry.get(&edited.id).await.expect("edited");
             assert_eq!((&read, read.kind, read.endpoint(), read.discount_adapter(), read.model_list_adapter()), (&edited, ChannelKind::Qiniu, ChannelKind::Qiniu.endpoint(), AdapterId::QiniuDiscount, AdapterId::QiniuModelList));
             assert_eq!(registry.get(&second.id).await.expect("untouched"), second);
-            assert_eq!(failure(&registry.get(&ChannelId("missing-channel".to_owned())).await.expect_err("miss")), "missing");
+            assert_eq!(failure(&registry.get(&ChannelId::new("missing-channel".to_owned())).await.expect_err("miss")), "missing");
             assert_eq!((failure(&parse_kind("other").expect_err("kind")), parse_kind("qiniu").expect("qiniu")), ("kind", ChannelKind::Qiniu));
             let cases = [
                 ("ch-qiniu-1", "", "key-ref-qiniu-1", 10_u64, "account", "kept"),

@@ -15,7 +15,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 fn request(name: &str) -> Request {
     Request {
-        channel: ChannelId("lab".into()),
+        channel: ChannelId::new("lab".into()),
         customer: "customer".into(),
         request: name.into(),
     }
@@ -59,7 +59,7 @@ fn registration() -> ChannelRegistration {
         kind: ChannelKind::Qiniu,
         account: Account("billing-account".into()),
         key_ref: KeyRef("test-reference".into()),
-        updated_at: UnixMillis(1),
+        updated_at: UnixMillis::new(1),
     }
 }
 
@@ -274,7 +274,7 @@ fn health_limits_and_account_replacement_fail_closed() {
         legacy
             .upsert(&ChannelRegistration {
                 account: Account("different".into()),
-                updated_at: UnixMillis(2),
+                updated_at: UnixMillis::new(2),
                 ..registration()
             })
             .await
@@ -600,7 +600,7 @@ fn capacity_operator_cannot_replace_registration_or_target_the_wrong_account() {
         control.register_once(&first).await.unwrap();
         assert_eq!(initial, position().await.unwrap());
         let mut second = first.clone();
-        second.updated_at = UnixMillis(500);
+        second.updated_at = UnixMillis::new(500);
         second.account = Account("other".into());
         assert_eq!(control.register_once(&second).await, Err(Error::Conflict));
         assert_eq!(registry.get(&first.id).await.unwrap(), first);
@@ -645,7 +645,7 @@ fn a_live_client_cannot_start_after_key_reference_rotation() {
         c.reserve(&rid, 1, END).await.unwrap();
         let mut other = first;
         other.key_ref = KeyRef("rotated.key".into());
-        other.updated_at = UnixMillis(2);
+        other.updated_at = UnixMillis::new(2);
         registry.upsert(&other).await.unwrap();
         assert_eq!(
             c.start(&rid).await,

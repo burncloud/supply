@@ -327,14 +327,15 @@ async fn listed_routes(
             let signed = row
                 .try_get::<Option<String>, _>("upstream")
                 .map_err(|err| CatalogError::Storage(database(err)))?
-                .map(ModelId);
-            Ok(ModelRoute {
-                upstream_model: signed
-                    .or_else(|| configured.cloned())
-                    .unwrap_or_else(|| record.model.clone()),
-                model: record.model,
-                channel: record.channel,
-            })
+                .map(ModelId::new);
+            let upstream_model = signed
+                .or_else(|| configured.cloned())
+                .unwrap_or_else(|| record.model.clone());
+            Ok(ModelRoute::new(
+                record.model,
+                record.channel,
+                upstream_model,
+            ))
         })
         .collect()
 }
@@ -397,8 +398,8 @@ fn decode_row(row: &sqlx::postgres::PgRow) -> Result<CatalogRecord, StoreError> 
     let tokens: i64 = row.try_get("max_output_tokens").map_err(database)?;
     let updated_at: i64 = row.try_get("updated_at").map_err(database)?;
     Ok(CatalogRecord {
-        model: ModelId(row.try_get("model").map_err(database)?),
-        channel: ChannelId(row.try_get("channel").map_err(database)?),
+        model: ModelId::new(row.try_get("model").map_err(database)?),
+        channel: ChannelId::new(row.try_get("channel").map_err(database)?),
         status: match status.as_str() {
             "listed" => ListingStatus::Listed,
             "delisted" => ListingStatus::Delisted,
@@ -408,7 +409,9 @@ fn decode_row(row: &sqlx::postgres::PgRow) -> Result<CatalogRecord, StoreError> 
             .ok()
             .filter(|&count| count != 0)
             .ok_or(StoreError::InvalidMaxOutputTokens)?,
-        updated_at: UnixMillis(u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?),
+        updated_at: UnixMillis::new(
+            u64::try_from(updated_at).map_err(|_| StoreError::ClockOutOfRange)?,
+        ),
     })
 }
 
@@ -461,11 +464,11 @@ mod tests {
         model: &str,
     ) -> CatalogRecord {
         CatalogRecord {
-            model: ModelId(model.to_owned()),
-            channel: ChannelId(channel.to_owned()),
+            model: ModelId::new(model.to_owned()),
+            channel: ChannelId::new(channel.to_owned()),
             status,
             max_output_tokens: tokens,
-            updated_at: UnixMillis(at),
+            updated_at: UnixMillis::new(at),
         }
     }
 
@@ -489,6 +492,7 @@ mod tests {
         match error {
             CatalogError::Rejected(CatalogRejection::UnknownModel) => "unknown",
             CatalogError::Storage(_) => "storage",
+            other => panic!("unexpected catalog error: {other:?}"),
         }
     }
 
@@ -541,7 +545,7 @@ mod tests {
                 route_of(&new)
             );
             new.status = ListingStatus::Delisted;
-            new.updated_at = UnixMillis(21);
+            new.updated_at = UnixMillis::new(21);
             catalog.upsert(&new).await.expect("delist one");
             assert_eq!(
                 catalog.channels(&old.model).await.expect("other"),
@@ -600,7 +604,7 @@ mod tests {
             }
             assert_eq!(
                 catalog
-                    .channels(&ModelId("model".into()))
+                    .channels(&ModelId::new("model".into()))
                     .await
                     .expect("all"),
                 expected
@@ -616,7 +620,7 @@ mod tests {
             ..listed.clone()
         };
         let relisted = CatalogRecord {
-            channel: ChannelId("ch-relisted".to_owned()),
+            channel: ChannelId::new("ch-relisted".to_owned()),
             ..listed.clone()
         };
         assert_eq!(
@@ -655,13 +659,13 @@ mod tests {
             let listed = row(ListingStatus::Listed, 128, 10, "ch-openai", "gpt-4o-mini");
             catalog.upsert(&listed).await.expect("upsert");
             assert_eq!(catalog.get(&listed.model).await.expect("get"), listed);
-            let route = ModelRoute { model: listed.model.clone(), channel: listed.channel.clone(), upstream_model: listed.model.clone() };
+            let route = route_of(&listed);
             assert_eq!(catalog.lookup(&listed.model).await.expect("lookup"), route);
             assert_eq!(catalog.channels(&listed.model).await.expect("channels"), std::slice::from_ref(&route));
             let mut misses = Vec::new();
             for name in ["gpt-4o", "gpt-4o-mini-2024", "GPT-4o-mini", ""] {
-                misses.push(rejection(&catalog.lookup(&ModelId(name.to_owned())).await.expect_err("miss")));
-                misses.push(rejection(&catalog.channels(&ModelId(name.to_owned())).await.expect_err("miss")));
+                misses.push(rejection(&catalog.lookup(&ModelId::new(name.to_owned())).await.expect_err("miss")));
+                misses.push(rejection(&catalog.channels(&ModelId::new(name.to_owned())).await.expect_err("miss")));
             }
             assert_eq!(misses, ["unknown"; 8]);
             let delisted = row(ListingStatus::Delisted, 256, 20, "ch-openai", "gpt-4o-mini");
@@ -671,7 +675,7 @@ mod tests {
             assert_eq!(catalog.get(&listed.model).await.expect("kept"), delisted);
             let relisted = row(ListingStatus::Listed, 512, 30, "ch-relisted", "gpt-4o-mini");
             catalog.upsert(&relisted).await.expect("relist");
-            let back = ModelRoute { model: relisted.model.clone(), channel: relisted.channel.clone(), upstream_model: relisted.model.clone() };
+            let back = route_of(&relisted);
             assert_ne!(back, route);
             assert_ne!(back.channel, delisted.channel);
             assert_eq!(catalog.lookup(&relisted.model).await.expect("back"), back);
@@ -679,7 +683,7 @@ mod tests {
             assert_eq!(channels, std::slice::from_ref(&back));
             assert!(!channels.contains(&route));
             assert_eq!(catalog.get(&relisted.model).await.expect("listed"), relisted);
-            assert_eq!(failure(&catalog.get(&ModelId("missing-model".to_owned())).await.expect_err("get")), "missing");
+            assert_eq!(failure(&catalog.get(&ModelId::new("missing-model".to_owned())).await.expect_err("get")), "missing");
             let mut zero = relisted.clone();
             zero.max_output_tokens = 0;
             assert_eq!(failure(&catalog.upsert(&zero).await.expect_err("zero")), "tokens");
@@ -704,7 +708,7 @@ mod tests {
         runtime().block_on(async {
             let names = [(
                 "a".into(),
-                [("public".into(), ModelId("engine-7".into()))].into(),
+                [("public".into(), ModelId::new("engine-7".into()))].into(),
             )]
             .into();
             let catalog = migrated().await.with_upstream_names(names);
@@ -713,7 +717,7 @@ mod tests {
             catalog.upsert(&a).await.unwrap();
             catalog.upsert(&b).await.unwrap();
             let mut expected = route_of(&a);
-            expected.upstream_model = ModelId("engine-7".into());
+            expected.upstream_model = ModelId::new("engine-7".into());
             assert_eq!(catalog.lookup(&a.model).await.unwrap(), expected);
             assert_eq!(
                 catalog.channels(&a.model).await.unwrap(),
@@ -724,7 +728,7 @@ mod tests {
                 Err(CatalogError::Rejected(_))
             ));
             a.status = ListingStatus::Delisted;
-            a.updated_at = UnixMillis(11);
+            a.updated_at = UnixMillis::new(11);
             catalog.upsert(&a).await.unwrap();
             assert_eq!(catalog.channels(&a.model).await.unwrap(), [route_of(&b)]);
         });
@@ -756,7 +760,7 @@ mod tests {
             );
             let names = [(
                 "a".into(),
-                [("public".into(), ModelId("other".into()))].into(),
+                [("public".into(), ModelId::new("other".into()))].into(),
             )]
             .into();
             let catalog = catalog.with_upstream_names(names);
@@ -780,11 +784,11 @@ mod tests {
     }
 
     fn route_of(record: &CatalogRecord) -> ModelRoute {
-        ModelRoute {
-            model: record.model.clone(),
-            channel: record.channel.clone(),
-            upstream_model: record.model.clone(),
-        }
+        ModelRoute::new(
+            record.model.clone(),
+            record.channel.clone(),
+            record.model.clone(),
+        )
     }
 
     async fn skip_hits(pool: &sqlx::PgPool) -> i64 {
@@ -808,7 +812,7 @@ mod tests {
     }
 
     async fn assert_nul_miss(catalog: &PostgresCatalog, raw: &str) {
-        let id = ModelId(raw.to_owned());
+        let id = ModelId::new(raw.to_owned());
         let lookup = rejection(&catalog.lookup(&id).await.expect_err("lookup"));
         let channels = rejection(&catalog.channels(&id).await.expect_err("channels"));
         let get = failure(&catalog.get(&id).await.expect_err("get"));
@@ -1050,7 +1054,7 @@ mod tests {
                     Err(StoreError::InvalidMaxOutputTokens)
                 ));
                 assert!(matches!(
-                    catalog.get(&ModelId("z-bad-tokens".to_owned())).await,
+                    catalog.get(&ModelId::new("z-bad-tokens".to_owned())).await,
                     Err(StoreError::InvalidMaxOutputTokens)
                 ));
                 sqlx::query("DELETE FROM catalog WHERE model = 'z-bad-tokens'")
