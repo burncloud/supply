@@ -1,6 +1,10 @@
 //! 显式启用的供应商目录和渠道准入。容量按并发请求计，配额单位由调用方定义。
 //! 使用数据库时钟，只有尚未派发的预留可以自动过期。
 
+mod admission;
+mod binding;
+pub use admission::{Request, State};
+
 use kernel::model::ChannelId;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::{PgPool, Row, SqlSafeStr};
@@ -130,6 +134,8 @@ impl From<sqlx::Error> for Error {
         {
             Some("supply_revision") => return Self::Conflict,
             Some("supply_active_parent") => return Self::Blocked(Blocked::SupplierDisabled),
+            Some("supply_dispatch_deadline") => return Self::Transition,
+            Some("supply_dispatch_health") => return Self::Blocked(Blocked::UnknownHealth),
             _ => {}
         }
         if value
@@ -215,6 +221,13 @@ impl Control {
                 "dispatch_binding".into(),
                 MigrationType::Simple,
                 include_str!("capacity/migrations/0002_dispatch_binding.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                3,
+                "dispatch_window".into(),
+                MigrationType::Simple,
+                include_str!("capacity/migrations/0003_dispatch_window.sql").into_sql_str(),
                 false,
             ),
         ]);
