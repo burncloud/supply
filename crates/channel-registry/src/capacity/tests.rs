@@ -174,7 +174,7 @@ fn old_unresolved_reservations_are_not_rebound_during_migration() {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(versions, [1, 2]);
+        assert_eq!(versions, [1, 2, 3]);
         let baseline: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM supply_registry_history
              WHERE event='baseline' AND previous_record IS NULL AND revision=1",

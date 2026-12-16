@@ -176,6 +176,95 @@ async fn reject_on_commit(c: &Control) {
 }
 
 #[test]
+fn reservation_expiry_during_lookup_write_rolls_back_dispatch() {
+    runtime().block_on(check_lookup_wait(false));
+}
+
+#[test]
+fn health_expiry_during_lookup_write_rolls_back_dispatch() {
+    runtime().block_on(check_lookup_wait(true));
+}
+
+async fn check_lookup_wait(health: bool) {
+    let c = ready(&limits()).await;
+    let id = request("waiting");
+    sqlx::raw_sql(
+        "CREATE TABLE test_holds (id int PRIMARY KEY);
+         INSERT INTO test_holds VALUES (1);
+         CREATE TABLE test_lookups (hold_id int REFERENCES test_holds(id))",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let mut blocker = c.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM test_holds WHERE id=1 FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let deadline = c.status(&id.channel).await.unwrap().observed_ms + 2000;
+    if health {
+        let mut policy = limits();
+        policy.healthy_until_ms = Some(deadline);
+        policy.revision += 1;
+        c.configure(&policy).await.unwrap();
+    }
+    c.reserve(&id, 1, if health { END } else { deadline })
+        .await
+        .unwrap();
+    let mut tx = c.pool.begin().await.unwrap();
+    c.start_bound_in(&mut tx, &id, TRACE, HOLD).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move {
+        sqlx::query("INSERT INTO test_lookups VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await
+    });
+    let waiting = "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))";
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if sqlx::query_scalar::<_, bool>(waiting)
+                .bind(pid)
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lookup must wait on the hold after dispatch was granted");
+    sqlx::query("SELECT pg_sleep_until(to_timestamp($1::bigint::double precision / 1000))")
+        .bind(deadline)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let error = task.await.unwrap().expect_err("stale dispatch committed");
+    let expected = if health {
+        Error::Blocked(super::Blocked::UnknownHealth)
+    } else {
+        Error::Transition
+    };
+    assert_eq!(Error::from(error), expected);
+    let rolled_back: bool = sqlx::query_scalar(
+        "SELECT state='pending' AND dispatch_trace IS NULL AND hold_digest IS NULL
+             AND NOT EXISTS (SELECT FROM test_lookups) FROM supply_reservations
+         WHERE request='waiting'",
+    )
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(rolled_back);
+}
+
+#[test]
 fn failed_dispatch_commit_preserves_the_unbound_reservation() {
     runtime().block_on(async {
         let c = ready(&limits()).await;
